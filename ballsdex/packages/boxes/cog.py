@@ -1,10 +1,13 @@
+from typing import Optional, List, Dict, Set, TYPE_CHECKING
+import re
 import discord
 from discord.ext import commands
 from discord import app_commands
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import io
-from tortoise.expressions import RawSQL, Q
+from tortoise.expressions import RawSQL, Q, F
+from tortoise.transactions import in_transaction
 import random
 from discord import Embed, Color, File
 from tortoise import models, fields
@@ -35,12 +38,388 @@ from ballsdex.core.models import (
     Trade,
     TradeObject,
     Special,
+    PackType,
+    UserPack,
+    UserPackDailyUsage,
 )
+from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.settings import settings
 from ballsdex.core.bot import BallsDexBot
 import ballsdex.packages.config.components as Components
 from ballsdex.core.image_generator.image_gen import draw_card
 from io import BytesIO
+
+
+_EMOJI_TAG_RE = re.compile(r"^<a?:[a-zA-Z0-9_]+:(\d+)>$")
+
+# Upper bound for any single currency amount typed into a command. Keeps values well inside
+# the DB column range and stops absurd inputs. Raise it if your economy needs bigger numbers.
+MAX_CURRENCY_AMOUNT = 1_000_000_000
+
+# Discord hard limits
+MAX_CHOICE_NAME_LEN = 100
+MAX_EMBED_FIELDS = 25
+
+# Discord channels for audit embeds. Point any of these at a dedicated channel if you want
+# them separated.
+PACK_LOG_CHANNEL_ID = 1341228457417248940      # daily / weekly claims
+PACK_BUY_LOG_CHANNEL_ID = 1341228457417248940  # /packs buy purchases
+OWNER_LOG_CHANNEL_ID = 1341228457417248940     # owner commands
+COINS_LOG_CHANNEL_ID = 1341228457417248940  # /coins give
+
+# /packs open: up to this many cards are listed one per line in the embed. Above it, the
+# embed switches to a compact summary and the full list is attached as a .txt file.
+PACK_OPEN_FULL_LIST_THRESHOLD = 10
+
+
+def truncate(text: str, limit: int) -> str:
+    """Trims text to `limit` characters, adding an ellipsis if it was cut."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+async def _resolve_log_channel(bot: "BallsDexBot", channel_id: int):
+    """Looks the channel up in the cache first, then falls back to the API.
+    Returns None (and logs the exact reason) if it can't be reached."""
+    channel = bot.get_channel(channel_id)
+    if channel:
+        return channel
+    try:
+        return await bot.fetch_channel(channel_id)
+    except discord.NotFound:
+        logger.warning(
+            "[LOG CHANNEL] Channel %s does not exist, or the bot is not in that server", channel_id
+        )
+    except discord.Forbidden:
+        logger.warning("[LOG CHANNEL] Bot has no access to channel %s", channel_id)
+    except Exception:
+        logger.exception("[LOG CHANNEL] Failed to fetch channel %s", channel_id)
+    return None
+
+
+async def send_log_embed(bot: "BallsDexBot", channel_id: int, embed: Embed) -> None:
+    """Posts an audit embed to a log channel. Never raises, so a logging failure can't break
+    the command that triggered it."""
+    channel = await _resolve_log_channel(bot, channel_id)
+    if not channel:
+        return
+    try:
+        await channel.send(embed=embed)
+    except discord.Forbidden:
+        logger.warning(
+            "[LOG CHANNEL] Missing Send Messages / Embed Links permission in channel %s", channel_id
+        )
+    except Exception:
+        logger.exception("[LOG CHANNEL] Failed to send embed to channel %s", channel_id)
+
+
+async def send_log_embed_text(bot: "BallsDexBot", channel_id: int, content: str) -> None:
+    """Plain-text counterpart of send_log_embed (used for the daily/weekly claim logs).
+    Never raises."""
+    channel = await _resolve_log_channel(bot, channel_id)
+    if not channel:
+        return
+    try:
+        await channel.send(content)
+    except discord.Forbidden:
+        logger.warning(
+            "[LOG CHANNEL] Missing Send Messages permission in channel %s", channel_id
+        )
+    except Exception:
+        logger.exception("[LOG CHANNEL] Failed to send message to channel %s", channel_id)
+
+
+def format_pack_emoji(bot: "BallsDexBot", pack: "PackType") -> str:
+    """Resolves a PackType's emoji field to a displayable string, falling back to a box.
+    Accepts a bare Discord emoji ID, a full <:name:id> / <a:name:id> tag (e.g. pasted directly
+    from Discord), or a plain unicode emoji character."""
+    if not pack.emoji:
+        return "📦"
+
+    raw = pack.emoji.strip()
+
+    tag_match = _EMOJI_TAG_RE.match(raw)
+    if tag_match:
+        emoji_id = int(tag_match.group(1))
+        emoji = bot.get_emoji(emoji_id)
+        return str(emoji) if emoji else "📦"
+
+    try:
+        emoji_id = int(raw)
+        emoji = bot.get_emoji(emoji_id)
+        return str(emoji) if emoji else "📦"
+    except ValueError:
+        # Not a tag, not a bare ID — treat as a plain unicode emoji and pass it through.
+        return raw
+
+
+def compute_rarity_weight(
+    rarity: float, min_rarity: float, max_rarity: float, min_weight: float, max_weight: float
+) -> float:
+    """Smoothly scales a ball's draw weight between min_weight (at min_rarity) and max_weight
+    (at max_rarity) using exponential interpolation, instead of hardcoded rarity buckets.
+    Hardcoded buckets give every ball inside a bucket the exact same weight regardless of
+    where it falls in that range, and produce a hard cliff at each bucket edge — this doesn't.
+    """
+    if max_rarity <= min_rarity:
+        return max(max_weight, 0.0001)
+    safe_min_weight = max(min_weight, 0.0001)
+    safe_max_weight = max(max_weight, 0.0001)
+    clamped_rarity = min(max(rarity, min_rarity), max_rarity)
+    t = (clamped_rarity - min_rarity) / (max_rarity - min_rarity)
+    return safe_min_weight * (safe_max_weight / safe_min_weight) ** t
+
+
+def weighted_choice(pairs: list[tuple]):
+    """Picks one item from a list of (item, weight) pairs without materializing a
+    weight-copies-of-each-item list (which loses precision when weights are floats).
+    Callers must pass a non-empty list."""
+    if not pairs:
+        raise ValueError("weighted_choice called with an empty pool")
+    total = sum(w for _, w in pairs)
+    if total <= 0:
+        return random.choice([item for item, _ in pairs])
+    roll = random.uniform(0, total)
+    upto = 0.0
+    for item, w in pairs:
+        upto += w
+        if upto >= roll:
+            return item
+    return pairs[-1][0]
+
+
+def roll_special(specials: list, modifier: float = 1.0):
+    """Rolls against an already-fetched list of specials. The list is shuffled first so that
+    no special gets priority just because of its DB ordering. `modifier` scales each
+    special's base chance; the result is clamped to 1.0."""
+    if not specials or modifier <= 0:
+        return None
+    for special in random.sample(specials, len(specials)):
+        chance = min(special.rarity * modifier, 1.0)
+        if random.random() < chance:
+            return special
+    return None
+
+
+def pull_sort_key(pull) -> tuple:
+    """Lower sorts first = better: specials first, then the rarest ball (lowest rarity
+    value), then the highest ATK+HP bonus."""
+    inst, ball, special = pull
+    return (0 if special else 1, ball.rarity, -(inst.attack_bonus + inst.health_bonus))
+
+
+def format_pull(inst, ball, special) -> str:
+    special_txt = f" [{special.name}]" if special else ""
+    return (
+        f"**#{inst.pk:0X} {ball.country}**{special_txt} "
+        f"(ATK:{inst.attack_bonus:+d}%, HP:{inst.health_bonus:+d}%)"
+    )
+
+
+def build_pack_results(
+    total_cards: int,
+    pulls: list,
+    full_list_threshold: int = PACK_OPEN_FULL_LIST_THRESHOLD,
+    limit: int = 4000,
+) -> str:
+    """Embed text for /packs open.
+
+    Small openings (<= full_list_threshold cards) list every card, one per line.
+    Bigger openings get a compact summary instead of a wall of text: totals, the best 5
+    pulls, the specials that dropped (grouped), and the most-duplicated cards. The full list
+    is attached separately as a .txt file by the command (see build_full_pull_list)."""
+    header = f"You obtained **{total_cards}** footballer card(s)!\n"
+
+    if len(pulls) <= full_list_threshold:
+        lines = [f"• {format_pull(*p)}" for p in pulls]
+        return truncate(header + "\n**Cards Received:**\n" + "\n".join(lines), limit)
+
+    sections = [header]
+
+    special_pulls = [p for p in pulls if p[2]]
+    sections.append(
+        f"✨ **Specials:** `{len(special_pulls)}`  •  "
+        f"🃏 **Unique cards:** `{len({p[1].pk for p in pulls})}`"
+    )
+
+    best = sorted(pulls, key=pull_sort_key)[:5]
+    best_lines = [
+        f"**{rank}.** {format_pull(*p)} · Rarity `{p[1].rarity}`"
+        for rank, p in enumerate(best, start=1)
+    ]
+    sections.append("🏆 **Best 5 pulls**\n" + "\n".join(best_lines))
+
+    if special_pulls:
+        special_counts = Counter(p[2].name for p in special_pulls)
+        shown = special_counts.most_common(8)
+        special_lines = [f"• {name} ×{count}" for name, count in shown]
+        hidden = len(special_counts) - len(shown)
+        if hidden > 0:
+            special_lines.append(f"*...and {hidden} more special type(s)*")
+        sections.append("🌟 **Specials pulled**\n" + "\n".join(special_lines))
+
+    country_counts = Counter(p[1].country for p in pulls)
+    dupes = [(name, count) for name, count in country_counts.most_common(5) if count > 1]
+    if dupes:
+        dupe_lines = [f"• {name} ×{count}" for name, count in dupes]
+        sections.append("🔁 **Most duplicated**\n" + "\n".join(dupe_lines))
+
+    sections.append("📎 *The full list of every card is attached.*")
+
+    return truncate("\n\n".join(sections), limit)
+
+
+def build_full_pull_list(pulls: list) -> str:
+    """Plain-text list of every pull, for the attachment on big openings."""
+    lines = []
+    for i, (inst, ball, special) in enumerate(pulls, start=1):
+        special_txt = f" [{special.name}]" if special else ""
+        lines.append(
+            f"{i}. #{inst.pk:0X} {ball.country}{special_txt} "
+            f"(ATK {inst.attack_bonus:+d}%, HP {inst.health_bonus:+d}%) "
+            f"rarity {ball.rarity}"
+        )
+    return "\n".join(lines)
+
+
+class ShopPackTransformer(app_commands.Transformer):
+    async def autocomplete(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self.get_options(interaction, value)
+
+    async def get_options(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        now = datetime.now(timezone.utc)
+        queryset = PackType.filter(active=True).filter(
+            Q(expires_at__isnull=True) | Q(expires_at__gt=now)
+        )
+        if value:
+            queryset = queryset.filter(name__icontains=value)
+        queryset = queryset.limit(25)
+        choices = []
+        for pack in await queryset:
+            choices.append(
+                app_commands.Choice(
+                    name=truncate(
+                        f"{pack.name} ({pack.rarity}) - {pack.cost:,} currency",
+                        MAX_CHOICE_NAME_LEN,
+                    ),
+                    value=str(pack.pk),
+                )
+            )
+        return choices
+
+    async def transform(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> Optional[PackType]:
+        now = datetime.now(timezone.utc)
+        try:
+            pack = (
+                await PackType.filter(pk=int(value), active=True)
+                .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+                .prefetch_related("special_event")
+                .first()
+            )
+            if not pack:
+                raise DoesNotExist()
+            return pack
+        except (DoesNotExist, ValueError):
+            logger.info(
+                "[TRANSFORM] %s (%s) selected unavailable shop pack value=%r",
+                interaction.user, interaction.user.id, value,
+            )
+            await interaction.response.send_message(
+                "Pack not found, no longer active, or has expired.", ephemeral=True
+            )
+            return None
+
+
+class OwnerPackTransformer(app_commands.Transformer):
+    """Like ShopPackTransformer but ignores active/expiry, for owner tools that can target any pack."""
+
+    async def autocomplete(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self.get_options(interaction, value)
+
+    async def get_options(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        queryset = PackType.all()
+        if value:
+            queryset = queryset.filter(name__icontains=value)
+        queryset = queryset.limit(25)
+        choices = []
+        for pack in await queryset:
+            choices.append(
+                app_commands.Choice(
+                    name=truncate(
+                        f"{pack.name} ({pack.rarity}) - {pack.cost:,} currency",
+                        MAX_CHOICE_NAME_LEN,
+                    ),
+                    value=str(pack.pk),
+                )
+            )
+        return choices
+
+    async def transform(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> Optional[PackType]:
+        try:
+            return await PackType.get(pk=int(value)).prefetch_related("special_event")
+        except (DoesNotExist, ValueError):
+            logger.info(
+                "[TRANSFORM] %s (%s) selected unknown owner pack value=%r",
+                interaction.user, interaction.user.id, value,
+            )
+            await interaction.response.send_message("Pack not found.", ephemeral=True)
+            return None
+
+
+class UserOwnedPackTransformer(app_commands.Transformer):
+    async def autocomplete(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self.get_options(interaction, value)
+
+    async def get_options(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> list[app_commands.Choice[str]]:
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        queryset = UserPack.filter(player=player, quantity__gt=0).select_related("pack_type")
+        if value:
+            queryset = queryset.filter(pack_type__name__icontains=value)
+        queryset = queryset.limit(25)
+        choices = []
+        for upack in await queryset:
+            ptype = upack.pack_type
+            choices.append(
+                app_commands.Choice(
+                    name=truncate(
+                        f"{ptype.name} ({ptype.rarity}) - Owned: {upack.quantity}",
+                        MAX_CHOICE_NAME_LEN,
+                    ),
+                    value=str(ptype.pk),
+                )
+            )
+        return choices
+
+    async def transform(
+        self, interaction: discord.Interaction["BallsDexBot"], value: str
+    ) -> Optional[PackType]:
+        try:
+            return await PackType.get(pk=int(value)).prefetch_related("special_event")
+        except (DoesNotExist, ValueError):
+            logger.info(
+                "[TRANSFORM] %s (%s) selected unknown owned pack value=%r",
+                interaction.user, interaction.user.id, value,
+            )
+            await interaction.response.send_message("Pack type not found.", ephemeral=True)
+            return None
+
 
 # Credits
 # -------
@@ -52,13 +431,6 @@ from io import BytesIO
 # Track last claim times
 last_daily_times = {}
 last_weekly_times = {}
-wallet_balance = defaultdict(int)
-packly_pool = defaultdict(int)
-active_multipackly: set[str] = set()
-multipackly_locks: dict[str, asyncio.Lock] = {}
-
-# Custom daily usage tracking for the /daily command (3 uses per day)
-daily_usage_tracking = {}
 
 # Dynamic Pack System Tracking
 pack_cooldown_tracking = {}      # Stores {user_id: datetime}
@@ -104,6 +476,7 @@ ownersid = {
     257972292645027841,
     1250399605733195906,
     596428982694707240,
+    1355041922837905529
 }
 
 # Cooldowns
@@ -111,36 +484,81 @@ DAILY_COOLDOWN = timedelta(hours=24)
 WEEKLY_COOLDOWN = timedelta(days=7)
 gamble_cooldowns = {}
 
+# Daily / weekly claim settings. The cooldown state itself is stored on the Player row
+# (daily_window_start, daily_claims_used, last_weekly_claim), so it survives bot restarts.
+DAILY_MAX_USES = 3
+DAILY_REWARD_COINS = 50
+WEEKLY_REWARD_COINS = 500
 
-class SkipView(View):
-    """View for skip button during multipack opening"""
 
-    def __init__(self, user_id: int):
-        super().__init__(timeout=60)
-        self.skipped = False
-        self.user_id = user_id
-        self.skip_event = asyncio.Event()
+async def grant_coins(player: Player, amount: int) -> Optional[int]:
+    """Adds coins under a row lock. Returns the new balance, or None on failure. Never raises,
+    so a coin problem can't undo a card that was already granted."""
+    try:
+        async with in_transaction():
+            locked = await Player.select_for_update().get(pk=player.pk)
+            locked.pack_balance += amount
+            await locked.save(update_fields=["pack_balance"])
+            return locked.pack_balance
+    except Exception:
+        logger.exception("[COINS] Failed to grant %s coins to player pk=%s", amount, player.pk)
+        return None
 
-    @discord.ui.button(label="Skip Animation", style=discord.ButtonStyle.secondary, emoji="⏭️")
-    async def skip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "❌ Only the person opening the packs can skip!", ephemeral=True
-            )
-            return
 
-        self.skipped = True
-        self.skip_event.set()
-        button.label = "Skipped ✓"
-        button.disabled = True
-        button.style = discord.ButtonStyle.success
+async def reserve_daily_use(player_pk: int) -> tuple[bool, int, Optional[timedelta]]:
+    """Atomically spends one daily use. Returns (allowed, uses_remaining, cooldown_left).
+    The window starts at the first use and lasts DAILY_COOLDOWN; after it expires the next
+    claim opens a fresh window."""
+    now = datetime.now(timezone.utc)
+    async with in_transaction():
+        p = await Player.select_for_update().get(pk=player_pk)
+        if p.daily_window_start is None or now - p.daily_window_start >= DAILY_COOLDOWN:
+            p.daily_window_start = now
+            p.daily_claims_used = 0
+        if p.daily_claims_used >= DAILY_MAX_USES:
+            return False, 0, p.daily_window_start + DAILY_COOLDOWN - now
+        p.daily_claims_used += 1
+        await p.save(update_fields=["daily_window_start", "daily_claims_used"])
+        return True, DAILY_MAX_USES - p.daily_claims_used, None
 
-        current_embed = interaction.message.embeds[0]
-        current_embed.description = "⏩ **Animation skipped! Showing final results...**"
-        current_embed.color = Color.green()
 
-        await interaction.response.edit_message(embed=current_embed, view=self)
-        self.stop()
+async def refund_daily_use(player_pk: int) -> None:
+    """Gives back a reserved daily use that never produced a card. Never raises."""
+    try:
+        async with in_transaction():
+            p = await Player.select_for_update().get(pk=player_pk)
+            p.daily_claims_used = max(0, p.daily_claims_used - 1)
+            if p.daily_claims_used == 0:
+                # No uses left in the window, so don't leave a half-expired window running.
+                p.daily_window_start = None
+            await p.save(update_fields=["daily_window_start", "daily_claims_used"])
+        logger.info("[DAILY PACK] Refunded a daily use for player pk=%s", player_pk)
+    except Exception:
+        logger.exception("[DAILY PACK] Failed to refund daily use for player pk=%s", player_pk)
+
+
+async def reserve_weekly_claim(
+    player_pk: int,
+) -> tuple[bool, Optional[datetime], Optional[datetime]]:
+    """Atomically spends the weekly claim. Returns (claimed, ready_at, previous_claim)."""
+    now = datetime.now(timezone.utc)
+    async with in_transaction():
+        p = await Player.select_for_update().get(pk=player_pk)
+        if p.last_weekly_claim and now - p.last_weekly_claim < WEEKLY_COOLDOWN:
+            return False, p.last_weekly_claim + WEEKLY_COOLDOWN, None
+        previous = p.last_weekly_claim
+        p.last_weekly_claim = now
+        await p.save(update_fields=["last_weekly_claim"])
+        return True, None, previous
+
+
+async def release_weekly_claim(player_pk: int, previous: Optional[datetime]) -> None:
+    """Restores the previous claim time after a failed claim. Never raises."""
+    try:
+        await Player.filter(pk=player_pk).update(last_weekly_claim=previous)
+        logger.info("[WEEKLY PACK] Released weekly claim for player pk=%s", player_pk)
+    except Exception:
+        logger.exception("[WEEKLY PACK] Failed to release weekly claim for player pk=%s", player_pk)
 
 
 class Claim(commands.GroupCog, name="packs"):
@@ -151,17 +569,538 @@ class Claim(commands.GroupCog, name="packs"):
     def __init__(self, bot: BallsDexBot):
         self.bot = bot
         self.bot_tutorial_seen = set()
-        self.bot_walletturorial_seen = set()
         self.active_users = set()
         super().__init__()
 
     owners = app_commands.Group(name="owners", description="Owner-only commands")
 
+    @app_commands.command(name="shop", description="Browse available packs in the pack shop")
+    async def pack_shop(self, interaction: discord.Interaction["BallsDexBot"]):
+        # Defer immediately: the queries below can easily outlast Discord's 3-second window.
+        await interaction.response.defer()
+        logger.debug("[PACK SHOP] %s (%s) opened the shop", interaction.user, interaction.user.id)
+
+        now = datetime.now(timezone.utc)
+        packs = (
+            await PackType.filter(active=True)
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            .order_by("cost")
+            .prefetch_related("special_event")
+        )
+
+        if not packs:
+            logger.info("[PACK SHOP] %s (%s) viewed an empty shop", interaction.user, interaction.user.id)
+            await interaction.followup.send("The pack shop is currently empty.")
+            return
+
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        today = datetime.now(timezone.utc).date()
+
+        # One query for every pack's usage row instead of a get_or_create per pack. The shop
+        # is read-only now: stale rows (from a previous day) are simply treated as 0 bought.
+        usage_rows = await UserPackDailyUsage.filter(
+            player=player, pack_type_id__in=[p.pk for p in packs]
+        )
+        usage_by_pack = {u.pack_type_id: u for u in usage_rows}
+
+        hidden_count = max(0, len(packs) - MAX_EMBED_FIELDS)
+        if hidden_count:
+            logger.warning(
+                "[PACK SHOP] %s active packs exceed the embed field limit; %s hidden from the shop",
+                len(packs), hidden_count,
+            )
+        packs = packs[:MAX_EMBED_FIELDS]
+
+        embed = Embed(
+            title="🛒 FootballDex Pack Shop",
+            description=(
+                f"Welcome to the FBD Pack Shop! Spend your coins here to buy packs.\n"
+                f"🪙 **Your Balance:** `{player.pack_balance:,} coins`\n\n"
+                f"*These packs are strictly untradeable*"
+            ),
+            color=Color.gold(),
+        )
+
+        for p in packs:
+            usage = usage_by_pack.get(p.pk)
+            if usage and usage.last_reset_date >= today:
+                bought = usage.bought_count
+            else:
+                bought = 0
+
+            remaining = max(0, p.daily_limit - bought)
+            event_tag = f" 🎉 **Event:** {p.special_event.name}" if p.special_event else ""
+            expiry_tag = (
+                f"\n• **Available until:** {discord.utils.format_dt(p.expires_at, 'R')}"
+                if p.expires_at
+                else ""
+            )
+            pack_emoji = format_pack_emoji(self.bot, p)
+            description = p.description or "No description."
+
+            embed.add_field(
+                name=truncate(f"{pack_emoji} {p.name} ({p.rarity})", 256),
+                value=truncate(
+                    f"• **Cost:** `{p.cost:,}` currency\n"
+                    f"• **Cards:** `{p.card_count}` per pack\n"
+                    f"• **Daily Allowance:** `{remaining}/{p.daily_limit}` remaining today\n"
+                    f"• *{description}*{event_tag}{expiry_tag}",
+                    1024,
+                ),
+                inline=False,
+            )
+
+        footer = "Use /packs buy pack_name:<pack> quantity:<amount> to purchase packs!"
+        if hidden_count:
+            footer += f" ({hidden_count} more pack(s) not shown — use the buy autocomplete to find them.)"
+        embed.set_footer(text=footer)
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="buy", description="Buy packs from the pack shop")
+    @app_commands.describe(
+        pack_name="Select the pack you wish to buy",
+        quantity="How many packs to buy",
+    )
+    async def buy_pack(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        pack_name: app_commands.Transform[PackType, ShopPackTransformer],
+        quantity: app_commands.Range[int, 1, 100] = 1,
+    ):
+        if not pack_name:
+            return
+
+        logger.info(
+            "[PACK BUY] %s (%s) started purchase: pack=%s (id=%s) qty=%s",
+            interaction.user, interaction.user.id, pack_name.name, pack_name.pk, quantity,
+        )
+
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        today = datetime.now(timezone.utc).date()
+
+        usage, _ = await UserPackDailyUsage.get_or_create(
+            player=player, pack_type=pack_name, defaults={"bought_count": 0, "last_reset_date": today}
+        )
+        if usage.last_reset_date < today:
+            usage.bought_count = 0
+            usage.last_reset_date = today
+            await usage.save(update_fields=["bought_count", "last_reset_date"])
+
+        # Early checks for fast feedback. These are repeated authoritatively inside the
+        # transaction below, since the confirmation prompt can sit open for a long time (and
+        # several prompts can be open at once).
+        if usage.bought_count + quantity > pack_name.daily_limit:
+            remaining = max(0, pack_name.daily_limit - usage.bought_count)
+            logger.info(
+                "[PACK BUY] %s (%s) blocked by daily limit: pack=%s wanted=%s remaining=%s limit=%s",
+                interaction.user, interaction.user.id, pack_name.name, quantity,
+                remaining, pack_name.daily_limit,
+            )
+            await interaction.response.send_message(
+                f"❌ Daily limit reached for **{pack_name.name}**! "
+                f"You can only buy `{remaining}` more today (Daily Limit: `{pack_name.daily_limit}`).",
+                ephemeral=True,
+            )
+            return
+
+        total_cost = pack_name.cost * quantity
+        if player.pack_balance < total_cost:
+            logger.info(
+                "[PACK BUY] %s (%s) insufficient funds: pack=%s qty=%s cost=%s balance=%s",
+                interaction.user, interaction.user.id, pack_name.name, quantity,
+                total_cost, player.pack_balance,
+            )
+            await interaction.response.send_message(
+                f"❌ You don't have enough currency! Required: `{total_cost:,}`, Balance: `{player.pack_balance:,}`.",
+                ephemeral=True,
+            )
+            return
+
+        confirm_view = ConfirmChoiceView(interaction)
+        confirm_embed = Embed(
+            title="🛒 Confirm Purchase",
+            description=(
+                f"Are you sure you want to buy **{quantity}x {pack_name.name}** "
+                f"for **{total_cost:,} currency**?"
+            ),
+            color=Color.blue(),
+        )
+        await interaction.response.send_message(embed=confirm_embed, view=confirm_view, ephemeral=True)
+        await confirm_view.wait()
+
+        if not confirm_view.value:
+            logger.info(
+                "[PACK BUY] %s (%s) cancelled (or timed out) purchase of %sx %s",
+                interaction.user, interaction.user.id, quantity, pack_name.name,
+            )
+            await interaction.followup.send("Cancelled purchase.", ephemeral=True)
+            return
+
+        # Re-validate the pack is still active and unexpired: the confirmation prompt can sit
+        # open for a while, and a pack could expire or be deactivated while the user waits.
+        fresh_pack = await PackType.get_or_none(pk=pack_name.pk)
+        now = datetime.now(timezone.utc)
+        if (
+            not fresh_pack
+            or not fresh_pack.active
+            or (fresh_pack.expires_at and fresh_pack.expires_at <= now)
+        ):
+            logger.warning(
+                "[PACK BUY] %s (%s) pack %s (id=%s) expired/deactivated during confirmation",
+                interaction.user, interaction.user.id, pack_name.name, pack_name.pk,
+            )
+            await interaction.followup.send(
+                "❌ This pack is no longer available for purchase.", ephemeral=True
+            )
+            return
+
+        # If an admin changed the price while the prompt was open, don't charge a price the
+        # user never agreed to.
+        if fresh_pack.cost != pack_name.cost:
+            logger.warning(
+                "[PACK BUY] %s (%s) price of %s changed during confirmation: %s -> %s",
+                interaction.user, interaction.user.id, fresh_pack.name,
+                pack_name.cost, fresh_pack.cost,
+            )
+            await interaction.followup.send(
+                f"❌ The price of **{fresh_pack.name}** changed while you were confirming "
+                f"(now `{fresh_pack.cost:,}` each). Please run the command again.",
+                ephemeral=True,
+            )
+            return
+
+        today = datetime.now(timezone.utc).date()
+        error: Optional[str] = None
+        old_balance: Optional[int] = None
+        new_balance: Optional[int] = None
+
+        try:
+            async with in_transaction():
+                # Locking the player row serializes every purchase by this user, so the daily
+                # limit and balance checks below can't be raced by parallel confirmations.
+                p_lock = await Player.select_for_update().get(discord_id=interaction.user.id)
+
+                dusage, _ = await UserPackDailyUsage.get_or_create(
+                    player=p_lock,
+                    pack_type=pack_name,
+                    defaults={"bought_count": 0, "last_reset_date": today},
+                )
+                if dusage.last_reset_date < today:
+                    dusage.bought_count = 0
+                    dusage.last_reset_date = today
+
+                if dusage.bought_count + quantity > fresh_pack.daily_limit:
+                    remaining = max(0, fresh_pack.daily_limit - dusage.bought_count)
+                    error = (
+                        f"❌ Daily limit reached for **{fresh_pack.name}**! "
+                        f"You can only buy `{remaining}` more today "
+                        f"(Daily Limit: `{fresh_pack.daily_limit}`)."
+                    )
+                elif p_lock.pack_balance < total_cost:
+                    error = "❌ Insufficient currency balance."
+                else:
+                    old_balance = p_lock.pack_balance
+                    p_lock.pack_balance -= total_cost
+                    new_balance = p_lock.pack_balance
+                    await p_lock.save(update_fields=["pack_balance"])
+
+                    upack, _ = await UserPack.get_or_create(
+                        player=p_lock, pack_type=pack_name, defaults={"quantity": 0}
+                    )
+                    upack.quantity = F("quantity") + quantity
+                    await upack.save(update_fields=["quantity"])
+
+                    dusage.bought_count += quantity
+                    await dusage.save(update_fields=["bought_count", "last_reset_date"])
+        except Exception:
+            logger.exception(
+                "[PACK BUY] Transaction failed for %s (%s): %sx %s (id=%s) cost=%s",
+                interaction.user, interaction.user.id, quantity, pack_name.name,
+                pack_name.pk, total_cost,
+            )
+            await interaction.followup.send(
+                "❌ Something went wrong with your purchase. "
+                "You were not charged — please try again.",
+                ephemeral=True,
+            )
+            return
+
+        if error:
+            logger.warning(
+                "[PACK BUY] %s (%s) rejected inside transaction (race): pack=%s qty=%s | %s",
+                interaction.user, interaction.user.id, pack_name.name, quantity, error,
+            )
+            await interaction.followup.send(error, ephemeral=True)
+            return
+
+        # Discord audit log for the purchase.
+        buy_log_embed = Embed(
+            title="Pack Purchase Log",
+            description=(
+                f"Buyer: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                f"Pack: **{quantity}x {pack_name.name}** (`#{pack_name.pk}`)\n"
+                f"Unit price: **{pack_name.cost:,}** | Total: **{total_cost:,}** coins\n"
+                f"Balance: `{old_balance:,}` → `{new_balance:,}`"
+            ),
+            color=Color.orange(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        buy_log_embed.set_footer(text="FootballDex Pack Shop Logs")
+        buy_log_embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        await send_log_embed(self.bot, PACK_BUY_LOG_CHANNEL_ID, buy_log_embed)
+
+        success_embed = Embed(
+            title="🎉 Packs Purchased!",
+            description=(
+                f"{interaction.user.name} Successfully bought **{quantity}x {pack_name.name}** for **{total_cost:,} currency**!\n"
+                f"Packs have been added to your untradable pack inventory.\n\n"
+                f"Use `/packs list` to view your packs or `/packs open` to open them!"
+            ),
+            color=Color.green(),
+        )
+        await interaction.followup.send(embed=success_embed)
+
+    @app_commands.command(name="list", description="View your inventory of untradable packs")
+    async def list_packs(self, interaction: discord.Interaction["BallsDexBot"]):
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        user_packs = await UserPack.filter(player=player, quantity__gt=0).select_related("pack_type")
+
+        if not user_packs:
+            logger.debug("[PACK LIST] %s (%s) has no packs", interaction.user, interaction.user.id)
+            await interaction.response.send_message(
+                "📦 You don't have any packs in your inventory. Buy some from `/packs shop`!",
+                ephemeral=True,
+            )
+            return
+
+        logger.debug(
+            "[PACK LIST] %s (%s) viewed inventory (%s pack types)",
+            interaction.user, interaction.user.id, len(user_packs),
+        )
+
+        embed = Embed(
+            title=f"📦 {interaction.user.display_name}'s Pack Inventory",
+            description="Here are the packs you currently hold in your wallet (untradable):",
+            color=Color.gold(),
+        )
+
+        for up in user_packs[:MAX_EMBED_FIELDS]:
+            ptype = up.pack_type
+            pack_emoji = format_pack_emoji(self.bot, ptype)
+            embed.add_field(
+                name=truncate(f"{pack_emoji} {ptype.name} ({ptype.rarity})", 256),
+                value=f"• **Quantity Owned:** `{up.quantity}`\n• **Cards per Pack:** `{ptype.card_count}`",
+                inline=False,
+            )
+
+        embed.set_footer(text="Use /packs open pack_name:<pack> quantity:<amount> to open your packs!")
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="open", description="Open one or more packs from your inventory")
+    @app_commands.describe(
+        pack_name="Select the pack you want to open",
+        quantity="Number of packs to open at the same time",
+    )
+    async def open_pack(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        pack_name: app_commands.Transform[PackType, UserOwnedPackTransformer],
+        quantity: app_commands.Range[int, 1, 100] = 1,
+    ):
+        if not pack_name:
+            return
+
+        logger.info(
+            "[PACK OPEN] %s (%s) started opening: pack=%s (id=%s) qty=%s",
+            interaction.user, interaction.user.id, pack_name.name, pack_name.pk, quantity,
+        )
+
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        upack = await UserPack.get_or_none(player=player, pack_type=pack_name)
+
+        if not upack or upack.quantity < quantity:
+            owned = upack.quantity if upack else 0
+            logger.info(
+                "[PACK OPEN] %s (%s) not enough %s: owned=%s requested=%s",
+                interaction.user, interaction.user.id, pack_name.name, owned, quantity,
+            )
+            await interaction.response.send_message(
+                f"❌ You don't have enough **{pack_name.name}** packs! Owned: `{owned}`, Requested: `{quantity}`.",
+                ephemeral=True,
+            )
+            return
+
+        confirm_view = ConfirmChoiceView(interaction)
+        confirm_embed = Embed(
+            title="🎁 Confirm Pack Opening",
+            description=f"Are you sure you want to open **{quantity}x {pack_name.name}**?",
+            color=Color.blue(),
+        )
+        await interaction.response.send_message(embed=confirm_embed, view=confirm_view, ephemeral=True)
+        await confirm_view.wait()
+
+        if not confirm_view.value:
+            logger.info(
+                "[PACK OPEN] %s (%s) cancelled (or timed out) opening %sx %s",
+                interaction.user, interaction.user.id, quantity, pack_name.name,
+            )
+            await interaction.followup.send("Cancelled pack opening.", ephemeral=True)
+            return
+
+        total_cards = quantity * pack_name.card_count
+
+        # Everything read-only is fetched BEFORE the transaction so it stays short, and so a
+        # problem here (e.g. no balls to pull) returns without consuming the user's packs.
+        all_balls = await Ball.filter(
+            enabled=True,
+            rarity__gte=pack_name.min_rarity,
+            rarity__lte=pack_name.max_rarity,
+        ).all()
+
+        if not all_balls:
+            logger.warning(
+                "[PACK OPEN] No enabled balls in rarity range %s-%s for pack %s (id=%s); "
+                "falling back to all enabled balls",
+                pack_name.min_rarity, pack_name.max_rarity, pack_name.name, pack_name.pk,
+            )
+            all_balls = await Ball.filter(enabled=True).all()
+
+        if not all_balls:
+            logger.error(
+                "[PACK OPEN] No enabled balls at all; %s (%s) opening of %sx %s aborted, nothing consumed",
+                interaction.user, interaction.user.id, quantity, pack_name.name,
+            )
+            await interaction.followup.send(
+                "❌ There are no footballers available to pull right now. "
+                "Your packs were not used.",
+                ephemeral=True,
+            )
+            return
+
+        # Store packs were previously a flat uniform pick within min_rarity/max_rarity —
+        # every ball in the pool had equal odds regardless of rarity. Now weighted the same
+        # way as daily/weekly, but with per-pack endpoints admins can tune in the panel via
+        # rarity_weight_min / rarity_weight_max.
+        weighted_pool = [
+            (
+                ball,
+                compute_rarity_weight(
+                    ball.rarity,
+                    pack_name.min_rarity,
+                    pack_name.max_rarity,
+                    pack_name.rarity_weight_min,
+                    pack_name.rarity_weight_max,
+                ),
+            )
+            for ball in all_balls
+        ]
+
+        # Fetch the active specials ONCE for the whole opening instead of once per card.
+        event_special = pack_name.special_event
+        active_specials = [] if event_special else await self.get_active_specials()
+
+        logger.debug(
+            "[PACK OPEN] pool=%s balls, active_specials=%s, event_special=%s, total_cards=%s",
+            len(weighted_pool), len(active_specials),
+            event_special.name if event_special else None, total_cards,
+        )
+
+        pulls = []  # (instance, ball, special), in pull order
+
+        try:
+            async with in_transaction():
+                upack_lock = await UserPack.select_for_update().get_or_none(
+                    player=player, pack_type=pack_name
+                )
+                if not upack_lock or upack_lock.quantity < quantity:
+                    logger.warning(
+                        "[PACK OPEN] %s (%s) no longer has enough %s at lock time (race): "
+                        "requested=%s, have=%s",
+                        interaction.user, interaction.user.id, pack_name.name, quantity,
+                        upack_lock.quantity if upack_lock else 0,
+                    )
+                    await interaction.followup.send(
+                        "❌ You no longer have enough packs to open.", ephemeral=True
+                    )
+                    return
+
+                upack_lock.quantity -= quantity
+                await upack_lock.save(update_fields=["quantity"])
+
+                for _ in range(total_cards):
+                    chosen_ball = weighted_choice(weighted_pool)
+                    special_bg = event_special or roll_special(
+                        active_specials, pack_name.special_chance_modifier
+                    )
+
+                    inst = await BallInstance.create(
+                        ball=chosen_ball,
+                        player=player,
+                        attack_bonus=random.randint(-20, 20),
+                        health_bonus=random.randint(-20, 20),
+                        special=special_bg,
+                    )
+                    pulls.append((inst, chosen_ball, special_bg))
+        except Exception:
+            # The transaction has rolled back, so no packs were consumed and no cards created.
+            logger.exception(
+                "[PACK OPEN] Failed opening %sx %s for %s (%s)",
+                quantity, pack_name.name, interaction.user, interaction.user.id,
+            )
+            await interaction.followup.send(
+                "❌ Something went wrong while opening your packs. "
+                "Nothing was consumed — please try again.",
+                ephemeral=True,
+            )
+            return
+
+        if pulls:
+            special_count = sum(1 for _, _, s in pulls if s)
+            best = min(pulls, key=pull_sort_key)
+            logger.info(
+                "[PACK OPEN] %s (%s) opened %sx %s -> %s cards, %s specials | best: %s (rarity %s)%s",
+                interaction.user, interaction.user.id, quantity, pack_name.name, len(pulls),
+                special_count, best[1].country, best[1].rarity,
+                f" [{best[2].name}]" if best[2] else "",
+            )
+
+        result_embed = Embed(
+            title=f"🎉 {interaction.user.name} Opened {quantity}x {pack_name.name}!",
+            description=build_pack_results(total_cards, pulls),
+            color=Color.green(),
+        )
+
+        # Big openings get a compact embed plus the complete list as a text file, so the
+        # channel doesn't fill up with one line per card.
+        send_kwargs = {"embed": result_embed}
+        if len(pulls) > PACK_OPEN_FULL_LIST_THRESHOLD:
+            full_list = build_full_pull_list(pulls)
+            send_kwargs["file"] = discord.File(
+                io.BytesIO(full_list.encode("utf-8")), filename="pack_results.txt"
+            )
+
+        try:
+            await interaction.followup.send(**send_kwargs)
+        except Exception:
+            # The cards were already granted, so a send failure must not look like a lost opening.
+            logger.exception(
+                "[PACK OPEN] Failed to send results to %s (%s); %s cards WERE granted",
+                interaction.user, interaction.user.id, len(pulls),
+            )
+            try:
+                await interaction.followup.send(
+                    f"⚠️ I couldn't display the results, but your {len(pulls)} card(s) were added. "
+                    f"Check your collection!",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
     def get_user_pack_tier(self, user: discord.User | discord.Member) -> dict:
         """Determines the user's tier based on their highest qualifying Discord role."""
         if not isinstance(user, discord.Member):
             return ROLE_CONFIG["default"]
-        
+
         user_role_ids = {role.id for role in user.roles}
         for tier_name in ["premiumPatreon", "paidAmbassador", "ambassador", "booster"]:
             tier = ROLE_CONFIG[tier_name]
@@ -169,88 +1108,500 @@ class Claim(commands.GroupCog, name="packs"):
                 return tier
         return ROLE_CONFIG["default"]
 
-    async def get_random_special(self) -> Special | None:
+    async def get_active_specials(self) -> list[Special]:
+        """Fetches the specials that are currently rollable (not hidden, inside their date
+        window). Returns an empty list on failure instead of falling back to every special,
+        so hidden or expired specials can never leak into a roll."""
         now = datetime.now(timezone.utc)
         try:
-            active_specials = await Special.filter(
+            return await Special.filter(
                 Q(start_date__isnull=True) | Q(start_date__lte=now),
                 Q(end_date__isnull=True) | Q(end_date__gte=now),
                 hidden=False,
             ).all()
-        except:
-            active_specials = await Special.all()
+        except Exception:
+            logger.exception("[SPECIALS] Failed to fetch active specials")
+            return []
 
-        if not active_specials:
+    async def get_random_special(self, modifier: float = 1.0) -> Special | None:
+        """Rolls for a random active special. `modifier` scales each special's base rarity
+        chance (from its own `rarity` field) — 1.0 is normal odds, 0 disables specials
+        entirely, values above 1.0 increase them. The resulting per-special chance is
+        clamped to 1.0 so a high modifier can't produce an invalid probability. Specials are
+        rolled in random order so none gets priority from DB ordering."""
+        if modifier <= 0:
             return None
-
-        for special in active_specials:
-            if random.random() < special.rarity:
-                return special
-        return None
-
-    async def _start_worker_manager(self):
-        while True:
-            user_id, packs, interaction = await self.pack_queue.get()
-            asyncio.create_task(
-                self._process_multipackly_and_clean_up(user_id, packs, interaction)
-            )
-            self.pack_queue.task_done()
-
-    async def _process_multipackly(self, user_id, packs, interaction):
-        return await self._process_multipackly_and_clean_up(user_id, packs, interaction)
-
-    async def _process_multipackly_and_clean_up(self, user_id, packs, interaction):
-        try:
-            await self._process_multipackly(user_id, packs, interaction)
-        except Exception as e:
-            logger.error(f"Error processing multipackly for user {user_id}: {e}")
-            try:
-                await interaction.followup.send(
-                    f"❌ An unexpected error occurred while opening your packs.", ephemeral=True
-                )
-            except discord.NotFound:
-                logger.warning(f"Could not send error message for user {user_id}")
-        finally:
-            self.active_users.discard(user_id)
+        return roll_special(await self.get_active_specials(), modifier)
 
     async def get_random_ball(self, player: Player) -> Ball | None:
-        owned_ids = set(
-            await BallInstance.filter(player=player).values_list("ball__id", flat=True)
-        )
-        all_balls = await Ball.filter(rarity__gte=0.03, rarity__lte=30.0, enabled=True).all()
+        # Endpoints unchanged from the old bucket ladder (lowest bucket weight was 20, highest
+        # was 1600) — only the flat, cliff-edged steps in between are now a smooth curve.
+        MIN_RARITY, MAX_RARITY = 0.03, 30.0
+        MIN_WEIGHT, MAX_WEIGHT = 20.0, 1600.0
+
+        all_balls = await Ball.filter(
+            rarity__gte=MIN_RARITY, rarity__lte=MAX_RARITY, enabled=True
+        ).all()
 
         if not all_balls:
+            logger.error(
+                "[DAILY BALL] No enabled balls in rarity range %s-%s", MIN_RARITY, MAX_RARITY
+            )
             return None
 
-        weighted_choices = []
-        for ball in all_balls:
-            base_weight = 1
+        weighted_choices = [
+            (
+                ball,
+                compute_rarity_weight(ball.rarity, MIN_RARITY, MAX_RARITY, MIN_WEIGHT, MAX_WEIGHT),
+            )
+            for ball in all_balls
+        ]
+        return weighted_choice(weighted_choices)
 
-            if 5.0 <= ball.rarity <= 30.0:
-                rarity_weight = 1600 
-            elif 2.5 <= ball.rarity < 5.0:
-                rarity_weight = 600
-            elif 1.5 <= ball.rarity < 2.5:
-                rarity_weight = 300 
-            elif 0.5 <= ball.rarity < 1.5:
-                rarity_weight = 100 
-            elif 0.1 < ball.rarity < 0.5:
-                rarity_weight = 30 
-            elif 0.01 <= ball.rarity <= 0.1:
-                rarity_weight = 20 
-            else:
-                rarity_weight = 1
+    async def getdasigmaballmate(self, player: Player) -> Ball | None:
+        # Endpoints unchanged from the old bucket ladder (lowest bucket weight was 20, highest
+        # was 900) — weekly's spread stays where it was, just without the flat cliffs.
+        MIN_RARITY, MAX_RARITY = 0.03, 5.0
+        MIN_WEIGHT, MAX_WEIGHT = 20.0, 900.0
 
-            final_weight = base_weight * rarity_weight
-            weighted_choices.append((ball, final_weight))
+        all_balls = await Ball.filter(
+            rarity__gte=MIN_RARITY, rarity__lte=MAX_RARITY, enabled=True
+        ).all()
 
-        choices = []
-        for ball, weight in weighted_choices:
-            choices.extend([ball] * int(weight))
-
-        if not choices:
+        if not all_balls:
+            logger.error(
+                "[WEEKLY BALL] No enabled balls in rarity range %s-%s", MIN_RARITY, MAX_RARITY
+            )
             return None
-        return random.choice(choices)
+
+        weighted_choices = [
+            (
+                ball,
+                compute_rarity_weight(ball.rarity, MIN_RARITY, MAX_RARITY, MIN_WEIGHT, MAX_WEIGHT),
+            )
+            for ball in all_balls
+        ]
+        return weighted_choice(weighted_choices)
+
+    def format_special_emoji(self, special: Special | None) -> str:
+        if not special:
+            return ""
+
+        if special.emoji:
+            try:
+                emoji_id = int(special.emoji)
+                emoji = self.bot.get_emoji(emoji_id) or "⚡"
+                return str(emoji)
+            except ValueError:
+                return special.emoji
+        return "⚡"
+
+    @owners.command(name="give")
+    @app_commands.describe(
+        user="User to give packs to",
+        pack_name="Pack type to give (any pack, active or not)",
+        quantity="How many packs to give",
+    )
+    async def owners_give(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        user: discord.User,
+        pack_name: app_commands.Transform[PackType, OwnerPackTransformer],
+        quantity: app_commands.Range[int, 1, 1000] = 1,
+    ):
+        """Directly grants packs to a user's untradable inventory. Owners only."""
+        if interaction.user.id not in ownersid:
+            logger.warning(
+                "[OWNER GIVE PACK] Unauthorized attempt by %s (%s) in guild=%s",
+                interaction.user, interaction.user.id,
+                interaction.guild.id if interaction.guild else None,
+            )
+            await interaction.response.send_message(
+                "You are not allowed to give packs ❌", ephemeral=True
+            )
+            return
+        if not pack_name:
+            return
+
+        target_player, _ = await Player.get_or_create(discord_id=str(user.id))
+        upack, _ = await UserPack.get_or_create(
+            player=target_player, pack_type=pack_name, defaults={"quantity": 0}
+        )
+        upack.quantity = F("quantity") + quantity
+        await upack.save(update_fields=["quantity"])
+
+        await send_log_embed(
+            self.bot,
+            OWNER_LOG_CHANNEL_ID,
+            Embed(
+                title="Owner Log: Packs Granted",
+                description=(
+                    f"Owner: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"Target: {user.mention} (`{user.id}`)\n"
+                    f"Pack: **{quantity}x {pack_name.name}** (`#{pack_name.pk}`)"
+                ),
+                color=Color.orange(),
+            ),
+        )
+
+        pack_emoji = format_pack_emoji(self.bot, pack_name)
+        embed = Embed(
+            title="🎁 Packs Granted",
+            description=(
+                f"{interaction.user.mention} gave **{quantity}x {pack_emoji} {pack_name.name}** "
+                f"to {user.mention}."
+            ),
+            color=Color.green(),
+        )
+        embed.set_footer(text="FootballDex Owner Tools")
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(
+        name="daily", description="Claim your daily Footballer! (3 uses per day)"
+    )
+    async def daily(self, interaction: discord.Interaction["BallsDexBot"]):
+        user_id = str(interaction.user.id)
+
+        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
+        if interaction.user.created_at > min_creation:
+            logger.info(
+                "[DAILY PACK] %s (%s) rejected: account younger than 14 days (created %s)",
+                interaction.user, interaction.user.id, interaction.user.created_at.isoformat(),
+            )
+            await interaction.response.send_message(
+                "Your account must be at least 14 days old to use this command.", ephemeral=True
+            )
+            return
+
+        player, _ = await Player.get_or_create(discord_id=user_id)
+
+        # Reserve the use in the DB under a row lock so concurrent invocations can't all pass.
+        allowed, new_remaining, cooldown_left = await reserve_daily_use(player.pk)
+        if not allowed:
+            total_seconds = int(cooldown_left.total_seconds())
+            hours, minutes = total_seconds // 3600, (total_seconds % 3600) // 60
+            logger.info(
+                "[DAILY PACK] %s (%s) on cooldown (%s remaining)",
+                interaction.user, interaction.user.id, cooldown_left,
+            )
+            await interaction.response.send_message(
+                f"⏰ You've used all {DAILY_MAX_USES} daily packs! Come back in {hours}h {minutes}m "
+                f"for your next set of daily packs.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await interaction.response.defer()
+            ball = await self.get_random_ball(player)
+
+            if not ball:
+                logger.error(
+                    "[DAILY PACK] No balls available for %s (%s), use refunded",
+                    interaction.user, interaction.user.id,
+                )
+                await refund_daily_use(player.pk)
+                await interaction.followup.send("No balls are available.", ephemeral=True)
+                return
+
+            special = await self.get_random_special()
+            instance = await BallInstance.create(
+                ball=ball,
+                player=player,
+                attack_bonus=random.randint(-20, 20),
+                health_bonus=random.randint(-20, 20),
+                special=special,
+            )
+        except Exception:
+            await refund_daily_use(player.pk)
+            logger.exception(
+                "[DAILY PACK] Failed for %s (%s)", interaction.user, interaction.user.id
+            )
+            try:
+                await interaction.followup.send(
+                    "❌ Something went wrong with your daily pack. "
+                    "Your use was not consumed — please try again.",
+                    ephemeral=True,
+                )
+            except Exception:
+                logger.exception("[DAILY PACK] Also failed to notify %s of the error", interaction.user.id)
+            return
+
+        # The card exists now, so a coin failure must not undo it: grant_coins never raises.
+        coins_earned = DAILY_REWARD_COINS
+        if await grant_coins(player, coins_earned) is None:
+            coins_earned = 0
+
+        logger.debug(
+            "[DAILY PACK] Created instance #%s (%s) for %s (%s), starting reveal",
+            f"{instance.pk:0X}", ball.country, interaction.user, interaction.user.id,
+        )
+
+        walkout_embed = Embed(title="🎉 Daily Pack Opening...", color=Color.dark_gray())
+        remaining_text = (
+            f"Remaining daily uses: {new_remaining}/{DAILY_MAX_USES}"
+            if new_remaining > 0
+            else "All daily uses consumed! Come back tomorrow."
+        )
+        walkout_embed.set_footer(text=remaining_text)
+
+        # The card already exists at this point, so a failure during the cosmetic reveal must
+        # never look like a lost pack: log it and tell the user where to find the card.
+        try:
+            msg = await interaction.followup.send(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
+            await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            regime_name = ball.cached_regime.name if ball.cached_regime else "Unknown"
+            walkout_embed.description += f"\n💳 **Card:** **{regime_name}**"
+            await msg.edit(embed=walkout_embed)
+
+            if special:
+                await asyncio.sleep(1.5)
+                special_emoji = ""
+                if special.emoji:
+                    try:
+                        emoji_id = int(special.emoji)
+                        special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
+                    except ValueError:
+                        special_emoji = special.emoji
+                else:
+                    special_emoji = "⚡"
+
+                walkout_embed.description += f"\n{special_emoji} **Special:** **{special.name}**"
+                await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            walkout_embed.description += (
+                f"\n💖 **Health:** `{instance.health}`\n⚽ **Attack:** `{instance.attack}`"
+            )
+            if coins_earned:
+                walkout_embed.description += f"\n🪙 **Coins:** `+{coins_earned:,}`"
+            await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            special_text = f" with **{special.name}** special!" if special else "!"
+            walkout_embed.title = f"🎁 You got **{ball.country}**{special_text}"
+            walkout_embed.color = Color.gold()
+
+            content, file, view = await instance.prepare_for_message(interaction)
+            walkout_embed.set_image(url="attachment://" + file.filename)
+            walkout_embed.set_author(
+                name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
+            )
+
+            await msg.edit(embed=walkout_embed, attachments=[file], view=view)
+            file.close()
+        except Exception:
+            logger.exception(
+                "[DAILY PACK] Reveal failed for %s (%s); card #%s (%s) WAS granted",
+                interaction.user, interaction.user.id, f"{instance.pk:0X}", ball.country,
+            )
+            try:
+                await interaction.followup.send(
+                    f"⚠️ The reveal animation failed, but you received **{ball.country}**. "
+                    f"Check your collection!",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
+        account_created = interaction.user.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        special_info = f" | Special: {special.name}" if special else ""
+
+        await send_log_embed_text(
+            self.bot,
+            PACK_LOG_CHANNEL_ID,
+            f"**{interaction.user.mention}** claimed a Daily pack and got **{ball.country}** "
+            f"(Use {DAILY_MAX_USES - new_remaining}/{DAILY_MAX_USES}){special_info}\n"
+            f"• Rarity: `{ball.rarity}` 💖 `{instance.attack_bonus}` ⚽ `{instance.health_bonus}`\n"
+            f"• Coins: `+{coins_earned:,}`\n"
+            f"• Footballer ID: `#{ball.pk:0X}`\n"
+            f"• Account created: `{account_created}`",
+        )
+
+
+    @app_commands.command(name="weekly", description="Claim your weekly Footballer!")
+    async def weekly(self, interaction: discord.Interaction["BallsDexBot"]):
+        user_id = str(interaction.user.id)
+
+        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
+        if interaction.user.created_at > min_creation:
+            logger.info(
+                "[WEEKLY PACK] %s (%s) rejected: account younger than 14 days (created %s)",
+                interaction.user, interaction.user.id, interaction.user.created_at.isoformat(),
+            )
+            await interaction.response.send_message(
+                "Your account must be at least 14 days old to use this command.", ephemeral=True
+            )
+            return
+
+        player, _ = await Player.get_or_create(discord_id=user_id)
+
+        # Reserve the claim in the DB under a row lock. It is only kept if the claim succeeds:
+        # rejected or failed attempts don't cost a week.
+        claimed, ready_at, previous_claim = await reserve_weekly_claim(player.pk)
+        if not claimed:
+            logger.info(
+                "[WEEKLY PACK] %s (%s) on cooldown until %s",
+                interaction.user, interaction.user.id, ready_at.isoformat(),
+            )
+            await interaction.response.send_message(
+                f"⏰ You already claimed your weekly Footballer! "
+                f"Come back {discord.utils.format_dt(ready_at, 'R')}.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            ball = await self.getdasigmaballmate(player)
+
+            if not ball:
+                logger.error(
+                    "[WEEKLY PACK] No balls available for %s (%s), claim released",
+                    interaction.user, interaction.user.id,
+                )
+                await release_weekly_claim(player.pk, previous_claim)
+                await interaction.response.send_message("No balls are available.", ephemeral=True)
+                return
+
+            special = await self.get_random_special()
+            instance = await BallInstance.create(
+                ball=ball,
+                player=player,
+                attack_bonus=random.randint(-20, 20),
+                health_bonus=random.randint(-20, 20),
+                special=special,
+            )
+
+            walkout_embed = discord.Embed(
+                title="🎉 Weekly Pack Opening...", color=discord.Color.dark_gray()
+            )
+            walkout_embed.set_footer(text="Come back in 7 days for your next claim!")
+            await interaction.response.defer()
+            msg = await interaction.followup.send(embed=walkout_embed)
+        except Exception:
+            await release_weekly_claim(player.pk, previous_claim)
+            logger.exception(
+                "[WEEKLY PACK] Failed for %s (%s)", interaction.user, interaction.user.id
+            )
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(
+                        "❌ Something went wrong with your weekly pack. "
+                        "Your claim was not used — please try again.",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.response.send_message(
+                        "❌ Something went wrong with your weekly pack. "
+                        "Your claim was not used — please try again.",
+                        ephemeral=True,
+                    )
+            except Exception:
+                logger.exception("[WEEKLY PACK] Also failed to notify %s of the error", interaction.user.id)
+            return
+
+        # The card exists now, so a coin failure must not undo it: grant_coins never raises.
+        coins_earned = WEEKLY_REWARD_COINS
+        if await grant_coins(player, coins_earned) is None:
+            coins_earned = 0
+
+        logger.debug(
+            "[WEEKLY PACK] Created instance #%s (%s) for %s (%s), starting reveal",
+            f"{instance.pk:0X}", ball.country, interaction.user, interaction.user.id,
+        )
+
+        # The card already exists, so a failure during the cosmetic reveal must not look like
+        # a lost claim.
+        try:
+            await asyncio.sleep(1.5)
+            walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
+            await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            regime_name = ball.cached_regime.name if ball.cached_regime else "Unknown"
+            walkout_embed.description += f"\n💳 **Card:** **{regime_name}**"
+            await msg.edit(embed=walkout_embed)
+
+            if special:
+                await asyncio.sleep(1.5)
+                special_emoji = ""
+                if special.emoji:
+                    try:
+                        emoji_id = int(special.emoji)
+                        special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
+                    except ValueError:
+                        special_emoji = special.emoji
+                else:
+                    special_emoji = "⚡"
+
+                walkout_embed.description += f"\n{special_emoji} **Special:** **{special.name}**"
+                await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            walkout_embed.description += (
+                f"\n💖 **Health:** `{instance.health}`\n⚽ **Attack:** `{instance.attack}`"
+            )
+            if coins_earned:
+                walkout_embed.description += f"\n🪙 **Coins:** `+{coins_earned:,}`"
+            await msg.edit(embed=walkout_embed)
+
+            await asyncio.sleep(1.5)
+            special_text = f" with **{special.name}** special!" if special else "!"
+            walkout_embed.title = f"🎁 You got **{ball.country}**{special_text}"
+            walkout_embed.color = discord.Color.from_rgb(229, 255, 0)
+
+            content, file, view = await instance.prepare_for_message(interaction)
+            walkout_embed.set_image(url="attachment://" + file.filename)
+            walkout_embed.set_author(
+                name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
+            )
+
+            await msg.edit(embed=walkout_embed, attachments=[file], view=view)
+            file.close()
+        except Exception:
+            logger.exception(
+                "[WEEKLY PACK] Reveal failed for %s (%s); card #%s (%s) WAS granted",
+                interaction.user, interaction.user.id, f"{instance.pk:0X}", ball.country,
+            )
+            try:
+                await interaction.followup.send(
+                    f"⚠️ The reveal animation failed, but you received **{ball.country}**. "
+                    f"Check your collection!",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
+        account_created = interaction.user.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        special_info = f" | Special: {special.name}" if special else ""
+
+        await send_log_embed_text(
+            self.bot,
+            PACK_LOG_CHANNEL_ID,
+            f"**{interaction.user.mention}** claimed a Weekly pack and got **{ball.country}**{special_info}\n"
+            f"• Rarity: `{ball.rarity}` 💖 `{instance.attack_bonus}` ⚽ `{instance.health_bonus}`\n"
+            f"• Coins: `+{coins_earned:,}`\n"
+            f"• Footballer ID: `#{ball.pk:0X}`\n"
+            f"• Account created: `{account_created}`",
+        )
+
+
+
+class Coins(commands.GroupCog, name="coins"):
+    """
+    Currency / wallet management commands, separated from the packs group.
+    """
+
+    def __init__(self, bot: BallsDexBot):
+        self.bot = bot
+        super().__init__()
+
+    owners = app_commands.Group(name="owners", description="Owner-only commands")
 
     async def safe_send_pinged_embed(
         self,
@@ -272,15 +1623,15 @@ class Claim(commands.GroupCog, name="packs"):
         except discord.InteractionResponded:
             pass
         except Exception:
-            pass
+            logger.exception("[SAFE SEND] interaction.response.send_message failed")
 
         try:
             await interaction.followup.send(content=content, embed=embed, allowed_mentions=allowed)
             return
         except discord.NotFound:
-            pass
+            logger.warning("[SAFE SEND] followup not found (interaction expired), trying channel")
         except Exception:
-            pass
+            logger.exception("[SAFE SEND] interaction.followup.send failed")
 
         try:
             if interaction.channel:
@@ -289,673 +1640,65 @@ class Claim(commands.GroupCog, name="packs"):
                 )
                 return
         except Exception:
-            pass
+            logger.exception("[SAFE SEND] channel.send fallback failed")
 
-    def check_daily_usage(self, user_id: str) -> tuple[bool, int]:
-        now = datetime.now(timezone.utc)
-
-        if user_id not in daily_usage_tracking:
-            daily_usage_tracking[user_id] = {"count": 0, "first_use": now}
-            return True, 3
-
-        user_data = daily_usage_tracking[user_id]
-        time_since_first_use = now - user_data["first_use"]
-
-        if time_since_first_use >= DAILY_COOLDOWN:
-            daily_usage_tracking[user_id] = {"count": 0, "first_use": now}
-            return True, 3
-
-        if user_data["count"] >= 3:
-            return False, 0
-
-        remaining = 3 - user_data["count"]
-        return True, remaining
-
-    def increment_daily_usage(self, user_id: str):
-        if user_id in daily_usage_tracking:
-            daily_usage_tracking[user_id]["count"] += 1
-
-    def get_daily_cooldown_remaining(self, user_id: str) -> timedelta | None:
-        if user_id not in daily_usage_tracking:
-            return None
-
-        user_data = daily_usage_tracking[user_id]
-        if user_data["count"] < 3:
-            return None
-
-        now = datetime.now(timezone.utc)
-        cooldown_end = user_data["first_use"] + DAILY_COOLDOWN
-
-        if now >= cooldown_end:
-            return None
-        return cooldown_end - now
-
-    async def getdasigmaballmate(self, player: Player) -> Ball | None:
-        owned_ids = set(
-            await BallInstance.filter(player=player).values_list("ball__id", flat=True)
-        )
-        all_balls = await Ball.filter(rarity__gte=0.03, rarity__lte=5.0, enabled=True).all()
-
-        if not all_balls:
-            return None
-
-        weighted_choices = []
-        for ball in all_balls:
-            base_weight = 1
-
-            if ball.rarity >= 4.5: 
-                rarity_weight = 900
-            elif ball.rarity >= 1.5:
-                rarity_weight = 500
-            elif ball.rarity >= 0.5: 
-                rarity_weight = 200
-            else: 
-                rarity_weight = 20
-
-            final_weight = base_weight * rarity_weight
-            weighted_choices.append((ball, final_weight))
-
-        choices = []
-        for ball, weight in weighted_choices:
-            choices.extend([ball] * int(weight))
-
-        if not choices:
-            return None
-        return random.choice(choices)
-
-    def format_special_emoji(self, special: Special | None) -> str:
-        if not special:
-            return ""
-
-        if special.emoji:
-            try:
-                emoji_id = int(special.emoji)
-                emoji = self.bot.get_emoji(emoji_id) or "⚡"
-                return str(emoji)
-            except ValueError:
-                return special.emoji
-        return "⚡"
-
-    @app_commands.command(
-        name="daily", description="Claim your daily Footballer! (3 uses per day)"
-    )
-    async def daily(self, interaction: discord.Interaction["BallsDexBot"]):
-        user_id = str(interaction.user.id)
-
-        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
-        if interaction.user.created_at > min_creation:
-            await interaction.response.send_message(
-                "Your account must be at least 14 days old to use this command.", ephemeral=True
-            )
-            return
-
-        can_use, remaining_uses = self.check_daily_usage(user_id)
-
-        if not can_use:
-            cooldown_remaining = self.get_daily_cooldown_remaining(user_id)
-            if cooldown_remaining:
-                hours = int(cooldown_remaining.total_seconds() // 3600)
-                minutes = int((cooldown_remaining.total_seconds() % 3600) // 60)
-                await interaction.response.send_message(
-                    f"⏰ You've used all 3 daily packs! Come back in {hours}h {minutes}m for your next set of daily packs.",
-                    ephemeral=True,
-                )
-                return
-
-        await interaction.response.defer()
-        self.increment_daily_usage(user_id)
-        _, new_remaining = self.check_daily_usage(user_id)
-        player, _ = await Player.get_or_create(discord_id=str(user_id))
-        ball = await self.get_random_ball(player)
-
-        if not ball:
-            await interaction.followup.send("No balls are available.", ephemeral=True)
-            return
-
-        special = await self.get_random_special()
-        instance = await BallInstance.create(
-            ball=ball,
-            player=player,
-            attack_bonus=random.randint(-20, 20),
-            health_bonus=random.randint(-20, 20),
-            special=special,
-        )
-
-        walkout_embed = Embed(title="🎉 Daily Pack Opening...", color=Color.dark_gray())
-        remaining_text = (
-            f"Remaining daily uses: {new_remaining}/3"
-            if new_remaining > 0
-            else "All daily uses consumed! Come back tomorrow."
-        )
-        walkout_embed.set_footer(text=remaining_text)
-        msg = await interaction.followup.send(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        regime_name = ball.cached_regime.name if ball.cached_regime else "Unknown"
-        walkout_embed.description += f"\n💳 **Card:** **{regime_name}**"
-        await msg.edit(embed=walkout_embed)
-
-        if special:
-            await asyncio.sleep(1.5)
-            special_emoji = ""
-            if special.emoji:
-                try:
-                    emoji_id = int(special.emoji)
-                    special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
-                except ValueError:
-                    special_emoji = special.emoji
-            else:
-                special_emoji = "⚡"
-
-            walkout_embed.description += f"\n{special_emoji} **Special:** **{special.name}**"
-            await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description += (
-            f"\n💖 **Health:** `{instance.health}`\n⚽ **Attack:** `{instance.attack}`"
-        )
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        special_text = f" with **{special.name}** special!" if special else "!"
-        walkout_embed.title = f"🎁 You got **{ball.country}**{special_text}"
-        walkout_embed.color = Color.gold()
-
-        content, file, view = await instance.prepare_for_message(interaction)
-        walkout_embed.set_image(url="attachment://" + file.filename)
-        walkout_embed.set_author(
-            name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
-        )
-
-        await msg.edit(embed=walkout_embed, attachments=[file], view=view)
-        file.close()
-
-        log_channel_id = 1361522228021297404 
-        log_channel = self.bot.get_channel(log_channel_id)
-        account_created = interaction.user.created_at.strftime("%Y-%m-%d %H:%M:%S")
-        special_info = f" | Special: {special.name}" if special else ""
-
-        if log_channel:
-            await log_channel.send(
-                f"**{interaction.user.mention}** claimed a Daily pack and got **{ball.country}** (Use {3-new_remaining}/3){special_info}\n"
-                f"• Rarity: `{ball.rarity}` 💖 `{instance.attack_bonus}` ⚽ `{instance.health_bonus}`\n"
-                f"• Footballer ID: `#{ball.pk:0X}`\n"
-                f"• Account created: `{account_created}`"
-            )
-
-        logger.info(
-            f"[DAILY PACK] {interaction.user} ({interaction.user.id}) received {ball.country} "
-            f"(Rarity: {ball.rarity}) | Account created: {account_created} | "
-            f"Daily use {3-new_remaining}/3 | Footballer ID: `#{ball.pk:0X}`{special_info}"
-        )
-
-    @app_commands.command(name="weekly", description="Claim your weekly Footballer!")
-    @app_commands.checks.cooldown(1, 604800, key=lambda i: i.user.id)
-    async def weekly(self, interaction: discord.Interaction["BallsDexBot"]):
-        user_id = str(interaction.user.id)
-
-        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
-        if interaction.user.created_at > min_creation:
-            await interaction.response.send_message(
-                "Your account must be at least 14 days old to use this command.", ephemeral=True
-            )
-            return
-
-        player, _ = await Player.get_or_create(discord_id=str(interaction.user.id))
-        ball = await self.getdasigmaballmate(player)
-
-        if not ball:
-            await interaction.response.send_message("No balls are available.", ephemeral=True)
-            return
-
-        special = await self.get_random_special()
-        instance = await BallInstance.create(
-            ball=ball,
-            player=player,
-            attack_bonus=random.randint(-20, 20),
-            health_bonus=random.randint(-20, 20),
-            special=special,
-        )
-
-        walkout_embed = discord.Embed(
-            title="🎉 Weekly Pack Opening...", color=discord.Color.dark_gray()
-        )
-        walkout_embed.set_footer(text="Come back in 7 days for your next claim!")
-        await interaction.response.defer()
-        msg = await interaction.followup.send(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        regime_name = ball.cached_regime.name if ball.cached_regime else "Unknown"
-        walkout_embed.description += f"\n💳 **Card:** **{regime_name}**"
-        await msg.edit(embed=walkout_embed)
-
-        if special:
-            await asyncio.sleep(1.5)
-            special_emoji = ""
-            if special.emoji:
-                try:
-                    emoji_id = int(special.emoji)
-                    special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
-                except ValueError:
-                    special_emoji = special.emoji
-            else:
-                special_emoji = "⚡"
-
-            walkout_embed.description += f"\n{special_emoji} **Special:** **{special.name}**"
-            await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description += (
-            f"\n💖 **Health:** `{instance.health}`\n⚽ **Attack:** `{instance.attack}`"
-        )
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        special_text = f" with **{special.name}** special!" if special else "!"
-        walkout_embed.title = f"🎁 You got **{ball.country}**{special_text}"
-        walkout_embed.color = discord.Color.from_rgb(229, 255, 0) 
-
-        content, file, view = await instance.prepare_for_message(interaction)
-        walkout_embed.set_image(url="attachment://" + file.filename)
-        walkout_embed.set_author(
-            name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
-        )
-
-        await msg.edit(embed=walkout_embed, attachments=[file], view=view)
-        file.close()
-
-        log_channel_id = 1361522228021297404 
-        log_channel = self.bot.get_channel(log_channel_id)
-        account_created = interaction.user.created_at.strftime("%Y-%m-%d %H:%M:%S")
-        special_info = f" | Special: {special.name}" if special else ""
-
-        if log_channel:
-            await log_channel.send(
-                f"**{interaction.user.mention}** claimed a Weekly pack and got **{ball.country}**{special_info}\n"
-                f"• Rarity: `{ball.rarity}` 💖 `{instance.attack_bonus}` ⚽ `{instance.health_bonus}`\n"
-                f"Footballer ID: `#{ball.pk:0X}`\n"
-                f"• Account created: `{account_created}`"
-            )
-
-        logger.info(
-            f"[WEEKLY PACK] {interaction.user} ({interaction.user.id}) received {ball.country} "
-            f"(Rarity: {ball.rarity}) | Account created: {account_created} | "
-            f"Footballer ID: `#{ball.pk:0X}`{special_info}"
-        )
-
-    @app_commands.command(name="packly", description="Claim your footballer from the packly!")
-    async def packly(self, interaction: discord.Interaction["BallsDexBot"]):
-        user_id = str(interaction.user.id)
-        u_id_int = interaction.user.id
-
-        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
-        if interaction.user.created_at > min_creation:
-            await interaction.response.send_message(
-                "Your account must be at least 14 days old to use this command.", ephemeral=True
-            )
-            return
-
-        if user_id not in wallet_balance:
-            wallet_balance[user_id] = 1 
-
-        if wallet_balance[user_id] < 1:
-            await interaction.response.send_message("You don't have enough packs!", ephemeral=True)
-            return
-
-        # --- DYNAMIC COOLDOWN & LIMIT VERIFICATION ---
-        now = datetime.now(timezone.utc)
-        tier = self.get_user_pack_tier(interaction.user)
-
-        last_open = pack_cooldown_tracking.get(u_id_int)
-        if last_open:
-            elapsed = (now - last_open).total_seconds()
-            if elapsed < tier["cooldownSeconds"]:
-                remaining = tier["cooldownSeconds"] - elapsed
-                await interaction.response.send_message(
-                    f"⏰ Cooldown active! Please wait {remaining:.1f}s before opening another pack.", ephemeral=True
-                )
-                return
-
-        daily_data = pack_daily_limit_tracking.get(u_id_int)
-        if daily_data and now < daily_data["reset_time"]:
-            if daily_data["count"] + 1 > tier["dailyLimit"]:
-                time_until_reset = daily_data["reset_time"] - now
-                hours = int(time_until_reset.total_seconds() // 3600)
-                minutes = int((time_until_reset.total_seconds() % 3600) // 60)
-                await interaction.response.send_message(
-                    f"🛑 Daily pack opening limit reached ({tier['dailyLimit']:,} max). Cycle resets in {hours}h {minutes}m.", ephemeral=True
-                )
-                return
-
-        # Commit Tracking Update
-        if u_id_int not in pack_daily_limit_tracking or now >= pack_daily_limit_tracking[u_id_int]["reset_time"]:
-            pack_daily_limit_tracking[u_id_int] = {"count": 0, "reset_time": now + timedelta(days=1)}
-        pack_daily_limit_tracking[u_id_int]["count"] += 1
-        pack_cooldown_tracking[u_id_int] = now
-        # ----------------------------------------------
-
-        wallet_balance[user_id] -= 1
-
-        player, _ = await Player.get_or_create(discord_id=str(interaction.user.id))
-        ball = await self.get_random_ball(player)
-
-        if not ball:
-            await interaction.response.send_message(
-                "No footballers are available.", ephemeral=True
-            )
-            return
-
-        special = await self.get_random_special()
-        instance = await BallInstance.create(
-            ball=ball,
-            player=player,
-            attack_bonus=random.randint(-20, 20),
-            health_bonus=random.randint(-20, 20),
-            special=special,
-        )
-
-        walkout_embed = discord.Embed(
-            title="🎁 Opening Packly...", color=discord.Color.dark_gray()
-        )
-        current_opened = pack_daily_limit_tracking[u_id_int]["count"]
-        walkout_embed.set_footer(text=f"FootballDex Packly | Daily Packs: {current_opened:,}/{tier['dailyLimit']:,}")
-        await interaction.response.defer()
-        msg = await interaction.followup.send(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        regime_name = ball.cached_regime.name if ball.cached_regime else "Unknown"
-        walkout_embed.description += f"\n💳 **Card:** **{regime_name}**"
-        await msg.edit(embed=walkout_embed)
-
-        if special:
-            await asyncio.sleep(1.5)
-            special_emoji = ""
-            if special.emoji:
-                try:
-                    emoji_id = int(special.emoji)
-                    special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
-                except ValueError:
-                    special_emoji = special.emoji
-            else:
-                special_emoji = "⚡"
-
-            walkout_embed.description += f"\n{special_emoji} **Special:** **{special.name}**"
-            await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        walkout_embed.description += (
-            f"\n💖 **Health:** `{instance.health}`\n⚽ **Attack:** `{instance.attack}`"
-        )
-        await msg.edit(embed=walkout_embed)
-
-        await asyncio.sleep(1.5)
-        special_text = f" with **{special.name}** special!" if special else "!"
-        walkout_embed.title = f"🎉 You claimed **{ball.country}** from Packly{special_text}"
-        walkout_embed.color = discord.Color.gold()
-
-        content, file, view = await instance.prepare_for_message(interaction)
-        walkout_embed.set_image(url="attachment://" + file.filename)
-        walkout_embed.set_author(
-            name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
-        )
-
-        await msg.edit(embed=walkout_embed, attachments=[file], view=view)
-        file.close()
-
-    @app_commands.command(
-        name="multipackly", description="Claim multiple footballers from the multipackly!"
-    )
-    @app_commands.describe(
-        packs="Number of packs to open (1-75)",
-        fast_open="Set to True to skip all animations and instantly open all packs"
-    )
-    async def multipackly(self, interaction: discord.Interaction["BallsDexBot"], packs: int, fast_open: bool = False):
-        user_id = str(interaction.user.id)
-        u_id_int = interaction.user.id
-
-        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
-        if interaction.user.created_at > min_creation:
-            await interaction.response.send_message(
-                "Your account must be at least 14 days old to use this command.", ephemeral=True
-            )
-            return
-
-        if user_id not in wallet_balance:
-            wallet_balance[user_id] = 1
-
-        if packs < 1 or packs > 75:
-            await interaction.response.send_message(
-                "You can only open between 1 and 75 packs!", ephemeral=True
-            )
-            return
-
-        if wallet_balance[user_id] < packs:
-            await interaction.response.send_message("You don't have enough packs!", ephemeral=True)
-            return
-
-        # --- DYNAMIC COOLDOWN & LIMIT VERIFICATION ---
-        now = datetime.now(timezone.utc)
-        tier = self.get_user_pack_tier(interaction.user)
-
-        last_open = pack_cooldown_tracking.get(u_id_int)
-        if last_open:
-            elapsed = (now - last_open).total_seconds()
-            if elapsed < tier["cooldownSeconds"]:
-                remaining = tier["cooldownSeconds"] - elapsed
-                await interaction.response.send_message(
-                    f"⏰ Cooldown active! Please wait {remaining:.1f}s before opening more packs.", ephemeral=True
-                )
-                return
-
-        daily_data = pack_daily_limit_tracking.get(u_id_int)
-        if daily_data and now < daily_data["reset_time"]:
-            if daily_data["count"] + packs > tier["dailyLimit"]:
-                allowed_packs = tier["dailyLimit"] - daily_data["count"]
-                time_until_reset = daily_data["reset_time"] - now
-                hours = int(time_until_reset.total_seconds() // 3600)
-                minutes = int((time_until_reset.total_seconds() % 3600) // 60)
-                await interaction.response.send_message(
-                    f"🛑 Opening {packs} packs would exceed your remaining daily limit ({allowed_packs:,} left). "
-                    f"Resets in {hours}h {minutes}m.", ephemeral=True
-                )
-                return
-
-        # Commit Tracking Update
-        if u_id_int not in pack_daily_limit_tracking or now >= pack_daily_limit_tracking[u_id_int]["reset_time"]:
-            pack_daily_limit_tracking[u_id_int] = {"count": 0, "reset_time": now + timedelta(days=1)}
-        pack_daily_limit_tracking[u_id_int]["count"] += packs
-        pack_cooldown_tracking[u_id_int] = now
-        # ----------------------------------------------
-
-        # Deduct packs
-        wallet_balance[user_id] -= packs
-        view = None
-
-        if fast_open:
-            await interaction.response.defer()
-        else:
-            first_embed = discord.Embed(
-                title="🎁 Opening Multipackly...",
-                description="Get ready to reveal your footballers!",
-                color=discord.Color.gold(),
-            )
-            first_embed.set_thumbnail(url=interaction.user.display_avatar.url)
-            first_embed.set_footer(text="FootballDex MultiPacklys")
-
-            view = SkipView(interaction.user.id)
-            await interaction.response.send_message(embed=first_embed, view=view)
-            message = await interaction.original_response()
-
-            try:
-                await asyncio.wait_for(view.skip_event.wait(), timeout=4.0)
-            except asyncio.TimeoutError:
-                pass
-
-        player, _ = await Player.get_or_create(discord_id=user_id)
-        all_balls = await Ball.filter(
-            rarity__gte=0.03, rarity__lte=30.0, enabled=True, hidden_from_packs=False
-        ).all()
-        
-        if not all_balls:
-            if fast_open:
-                await interaction.followup.send("No footballers are available.", ephemeral=True)
-            else:
-                await message.edit(content="No footballers are available.", embed=None, view=None)
-            return
-
-        weighted_choices = []
-        for b in all_balls:
-            if 5.0 <= b.rarity <= 30.0: rarity_weight = 1600
-            elif 2.5 <= b.rarity < 5.0: rarity_weight = 600
-            elif 1.5 <= b.rarity < 2.5: rarity_weight = 300
-            elif 0.5 < b.rarity < 1.5: rarity_weight = 100
-            elif 0.1 < b.rarity < 0.5: rarity_weight = 30
-            elif 0.01 <= b.rarity <= 0.1: rarity_weight = 20
-            else: rarity_weight = 1
-            weighted_choices.extend([b] * rarity_weight)
-
-        active_specials = await Special.filter(
-            Q(start_date__isnull=True) | Q(start_date__lte=now),
-            Q(end_date__isnull=True) | Q(end_date__gte=now),
-            hidden=False,
-        ).all()
-
-        pulled_balls = []
-        special_counts = {}
-        instances_to_create = []
-
-        for _ in range(packs):
-            ball = random.choice(weighted_choices)
-            special = None
-            if active_specials:
-                for sp in active_specials:
-                    if random.random() < sp.rarity:
-                        special = sp
-                        break
-
-            if special:
-                special_counts[special.name] = special_counts.get(special.name, 0) + 1
-
-            instances_to_create.append(
-                BallInstance(
-                    ball=ball,
-                    player=player,
-                    attack_bonus=random.randint(-20, 20),
-                    health_bonus=random.randint(-20, 20),
-                    special=special,
-                )
-            )
-            pulled_balls.append(ball)
-
-        await BallInstance.bulk_create(instances_to_create)
-        balance = wallet_balance.get(user_id, 0)
-
-        if not fast_open and view is not None and not view.skipped:
-            cards_to_animate = min(packs, 3) 
-            for i in range(cards_to_animate):
-                if view.skipped:
-                    break 
-                
-                ball = pulled_balls[i]
-                special = instances_to_create[i].special
-                
-                special_info = ""
-                if special:
-                    special_emoji = "⚡"
-                    if special.emoji:
-                        try:
-                            emoji_id = int(special.emoji)
-                            special_emoji = self.bot.get_emoji(emoji_id) or "⚡"
-                        except ValueError:
-                            special_emoji = special.emoji
-                    special_info = f"\n{special_emoji} **Special:** {special.name}"
-
-                walkout_embed = discord.Embed(
-                    title=f"🏆 You pulled {ball.country}!",
-                    description=f"**Rarity:** {ball.rarity}\n⚽ **Attack:** {ball.attack}\n❤️ **Health:** {ball.health}{special_info}",
-                    color=discord.Color.random(),
-                )
-                walkout_embed.set_thumbnail(url=interaction.user.display_avatar.url)
-                walkout_embed.set_footer(text=f"FootballDex Pack Opening ({i+1}/{packs})")
-
-                await message.edit(embed=walkout_embed, view=view)
-
-                try:
-                    await asyncio.wait_for(view.skip_event.wait(), timeout=3.0)
-                except asyncio.TimeoutError:
-                    pass
-
-        special_summary = ""
-        if special_counts:
-            special_summary = "\n\n**Specials Pulled:**\n" + "\n".join(
-                f"**{name}** ({count})" for name, count in special_counts.items()
-            )
-
-        top_5 = sorted(pulled_balls, key=lambda b: b.rarity, reverse=False)[:5]
-        top_5_summary = "\n**Top 5 Pulls:**\n" + ", ".join(f"**{b.country}**" for b in top_5)
-
-        current_opened = pack_daily_limit_tracking[u_id_int]["count"]
-        final_embed = discord.Embed(
-            title="🎉 All Footballers Revealed!",
-            description=(
-                f"Your Multi-Packly has been done!\n\n"
-                f"*Here is what you got in your multipackly:*\n"
-                f"**{', '.join(b.country for b in pulled_balls)}!**\n"
-                f"{top_5_summary}\n"
-                f"{special_summary}\n\n"
-                f"🪙 **New Packly Balance: {balance}**"
-            ),
-            color=discord.Color.green(),
-        )
-        final_embed.set_footer(text=f"FootballDex MultiPacklys | Daily Packs: {current_opened:,}/{tier['dailyLimit']:,}")
-        
-        if fast_open:
-            await interaction.followup.send(embed=final_embed)
-        else:
-            await message.edit(embed=final_embed, view=None)
+        logger.error("[SAFE SEND] All delivery methods failed for user %s", user.id)
 
     @owners.command(name="add")
-    async def ownerspacklyadd(
-        self, interaction: discord.Interaction["BallsDexBot"], user: discord.User, packs: int
+    async def owners_add(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        user: discord.User,
+        amount: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT],
     ):
-        """Add packs from a user's wallet (owners only)."""
-        user_id = str(interaction.user.id)
-        username = interaction.user.name
-
+        """Add currency to a user's wallet (owners only)."""
         if interaction.user.id not in ownersid:
+            logger.warning(
+                "[OWNER COINS] Unauthorized ADD attempt by %s (%s): target=%s (%s) amount=%s",
+                interaction.user, interaction.user.id, user, user.id, f"{amount:,}",
+            )
             await interaction.response.send_message(
-                "You are not allowed to add packly's to other people or youself ❌", ephemeral=True
+                "You are not allowed to add currency to other people or yourself ❌", ephemeral=True
             )
             return
 
-        target_user_id = str(user.id)
-        if target_user_id not in wallet_balance:
-            wallet_balance[target_user_id] = 1 
+        target_player, _ = await Player.get_or_create(
+            discord_id=str(user.id), defaults={"pack_balance": 0}
+        )
 
-        wallet_balance[target_user_id] += packs
+        # Lock the row so a concurrent buy/give can't overwrite this change with a stale balance.
+        async with in_transaction():
+            locked = await Player.select_for_update().get(pk=target_player.pk)
+            old_balance = locked.pack_balance
+            locked.pack_balance += amount
+            await locked.save(update_fields=["pack_balance"])
+            new_balance = locked.pack_balance
+
+        await send_log_embed(
+            self.bot,
+            OWNER_LOG_CHANNEL_ID,
+            discord.Embed(
+                title="Owner Log: Currency Added",
+                description=(
+                    f"Owner: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"Target: {user.mention} (`{user.id}`)\n"
+                    f"Amount: **{amount:,}**\n"
+                    f"Balance: `{old_balance:,}` → `{new_balance:,}`"
+                ),
+                color=discord.Color.orange(),
+            ),
+        )
 
         embed = discord.Embed(
-            title="📦 Pack Added Successfully!",
+            title="🪙 Currency Added Successfully!",
             description=(
-                f"**{interaction.user.display_name}** has added you **{packs}** pack(s)! 🎁\n\n"
-                f"🪙 **Your New Balance:** `{wallet_balance[target_user_id]} packs`"
+                f"**{interaction.user.display_name}** has added **{amount:,}** currency to your balance! 🎁\n\n"
+                f"🪙 **Your New Balance:** `{new_balance:,} coins`"
             ),
             color=discord.Color.green(),
         )
         embed.set_footer(text="FootballDex Wallet System")
-        embed.set_thumbnail(url=user.display_avatar.url) 
+        embed.set_thumbnail(url=user.display_avatar.url)
 
         await self.safe_send_pinged_embed(
             interaction, user, embed, content_mention=f"{user.mention}"
@@ -963,229 +1706,201 @@ class Claim(commands.GroupCog, name="packs"):
 
     @owners.command(name="remove")
     async def owners_remove(
-        self, interaction: discord.Interaction["BallsDexBot"], user: discord.User, packs: int
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        user: discord.User,
+        amount: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT],
     ):
-        """Remove packs from a user's wallet (owners only)."""
-        user_id = str(interaction.user.id)
-        username = interaction.user.name
-
+        """Remove currency from a user's wallet (owners only)."""
         if interaction.user.id not in ownersid:
+            logger.warning(
+                "[OWNER COINS] Unauthorized REMOVE attempt by %s (%s): target=%s (%s) amount=%s",
+                interaction.user, interaction.user.id, user, user.id, f"{amount:,}",
+            )
             await interaction.response.send_message(
-                "You are not allowed to remove packly's from other people or youself ❌",
+                "You are not allowed to remove currency from other people or yourself ❌",
                 ephemeral=True,
             )
             return
 
-        target_user_id = str(user.id)
-        if target_user_id not in wallet_balance:
-            wallet_balance[target_user_id] = 0 
+        target_player, _ = await Player.get_or_create(discord_id=str(user.id))
 
-        wallet_balance[target_user_id] = max(0, wallet_balance[target_user_id] - packs)
+        async with in_transaction():
+            locked = await Player.select_for_update().get(pk=target_player.pk)
+            old_balance = locked.pack_balance
+            locked.pack_balance = max(0, locked.pack_balance - amount)
+            actually_removed = old_balance - locked.pack_balance  # may be less than `amount`
+            await locked.save(update_fields=["pack_balance"])
+            new_balance = locked.pack_balance
+
+        await send_log_embed(
+            self.bot,
+            OWNER_LOG_CHANNEL_ID,
+            discord.Embed(
+                title="Owner Log: Currency Removed",
+                description=(
+                    f"Owner: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"Target: {user.mention} (`{user.id}`)\n"
+                    f"Requested: **{amount:,}** | Actually removed: **{actually_removed:,}**\n"
+                    f"Balance: `{old_balance:,}` → `{new_balance:,}`"
+                ),
+                color=discord.Color.orange(),
+            ),
+        )
 
         embed = discord.Embed(
-            title="FootballDex Packs Removed!",
+            title="🪙 Currency Removed!",
             description=(
-                f"{interaction.user.mention} has removed **{packs}** pack(s) from {user.mention}'s wallet.\n"
-                f"🪙 **{user.name}'s New Balance**: `{wallet_balance[target_user_id]} packs`"
+                f"{interaction.user.mention} has removed **{amount:,}** currency from {user.mention}'s wallet.\n"
+                f"🪙 **{user.name}'s New Balance**: `{new_balance:,} coins`"
             ),
             color=discord.Color.red(),
         )
-        embed.set_footer(text="Packly System")
+        embed.set_footer(text="FootballDex Economy System")
         embed.set_thumbnail(url=user.display_avatar.url)
 
         await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(
-        name="gamblepack",
-        description="Gamble your packlys for a chance to win double – or lose it all!",
-    )
-    @app_commands.describe(amount="How many packs to gamble (fixed 50/50 chance)")
-    async def gamblepack(self, interaction: discord.Interaction["BallsDexBot"], amount: int = 1):
-        user_id = str(interaction.user.id)
-
-        min_creation = datetime.now(timezone.utc) - timedelta(days=14)
-        if interaction.user.created_at > min_creation:
-            await interaction.response.send_message(
-                "Your account must be at least 14 days old to use this command.", ephemeral=True
-            )
-            return
-
-        now = datetime.utcnow()
-
-        if amount < 1:
-            await interaction.response.send_message(
-                "You must gamble at least 1 pack.", ephemeral=True
-            )
-            return
-
-        if amount > 10000:
-            await interaction.response.send_message(
-                "❌ You can only gamble up to 10000 packlys at once.", ephemeral=True
-            )
-            return
-
-        if user_id not in wallet_balance:
-            wallet_balance[user_id] = 0
-
-        if wallet_balance[user_id] < amount:
-            await interaction.response.send_message(
-                "❌ You don't have enough packlys to gamble that many.", ephemeral=True
-            )
-            return
-
-        wallet_balance[user_id] -= amount
-
-        await interaction.response.defer()
-
-        suspense = discord.Embed(
-            title=f"🎲 Gambling {amount} packly{'s' if amount > 1 else ''}...",
-            description="Rolling the dice...",
-            color=discord.Color.dark_grey(),
-        )
-        suspense.set_footer(text="Good luck...")
-        msg = await interaction.followup.send(embed=suspense)
-
-        await asyncio.sleep(2)
-
-        result = "win" if random.choice([True, False]) else "lose"
-
-        if result == "win":
-            reward = amount * 2
-            wallet_balance[user_id] += reward
-            suspense.title = f"🎉 You WON {reward} packlys!"
-            suspense.color = discord.Color.green()
-            suspense.description = f"Luck is on your side. You risked {amount}, and won {reward}!"
-        else:
-            suspense.title = f"💀 You LOST your {amount} packly{'s' if amount > 1 else ''}!"
-            suspense.color = discord.Color.red()
-            suspense.description = "Bad luck... you lost it all."
-
-        await msg.edit(embed=suspense)
-
-        log_channel_id = 1341228457417248940
-        log_channel = self.bot.get_channel(log_channel_id)
-        if log_channel:
-            await log_channel.send(
-                f"🎲 **{interaction.user.mention}** gambled `{amount}` packlys and **{result.upper()}**.\n"
-                f"🎯 Win chance: `50%`\n"
-                f"📦 New balance: `{wallet_balance[user_id]}`"
-            )
-
-    @app_commands.command(name="give")
+    @app_commands.command(name="give", description="Give currency to another user")
+    @app_commands.guild_only()
     @app_commands.checks.cooldown(1, 10, key=lambda i: i.user.id)
     async def give(
-        self, interaction: discord.Interaction["BallsDexBot"], member: discord.Member, packs: int
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        member: discord.Member,
+        amount: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT],
     ):
-        """Give pack(s) to a user or a friend!"""
-
-        sender_id = str(interaction.user.id)
-        receiver_id = str(member.id)
-        PACKLY_LOG_CHANNEL_ID = 1341228457417248940
+        """Give currency to a user or a friend!"""
 
         if interaction.user.id == member.id:
+            logger.info(
+                "[COINS GIVE] %s (%s) tried to give currency to themselves",
+                interaction.user, interaction.user.id,
+            )
             await interaction.response.send_message(
-                "You cannot give packlys to yourself.", ephemeral=True
+                "You cannot give currency to yourself.", ephemeral=True
             )
             return
 
-        if packs <= 0:
+        if member.bot:
+            logger.info(
+                "[COINS GIVE] %s (%s) tried to give currency to bot %s (%s)",
+                interaction.user, interaction.user.id, member, member.id,
+            )
             await interaction.response.send_message(
-                "Amount must be greater than 0.", ephemeral=True
+                "You cannot give currency to bots.", ephemeral=True
             )
             return
 
-        sender_balance = wallet_balance.get(sender_id, 0)
+        sender, _ = await Player.get_or_create(discord_id=str(interaction.user.id))
+        receiver, _ = await Player.get_or_create(discord_id=str(member.id))
 
-        if sender_balance < packs:
-            await interaction.response.send_message(
-                f"You don't have enough packlys. You currently have **{sender_balance}**.",
-                ephemeral=True,
+        error: Optional[str] = None
+        locked_sender = None
+        locked_receiver = None
+
+        async with in_transaction():
+            # Lock both rows in a fixed (pk) order so two opposite transfers can't deadlock,
+            # and so the balance check and the update happen atomically.
+            locked_rows = await (
+                Player.select_for_update()
+                .filter(pk__in=[sender.pk, receiver.pk])
+                .order_by("id")
             )
+            locked = {p.pk: p for p in locked_rows}
+            locked_sender = locked[sender.pk]
+            locked_receiver = locked[receiver.pk]
+
+            if locked_sender.pack_balance < amount:
+                error = (
+                    f"You don't have enough currency. You currently have "
+                    f"**{locked_sender.pack_balance:,} coins**."
+                )
+            else:
+                locked_sender.pack_balance -= amount
+                locked_receiver.pack_balance += amount
+                await locked_sender.save(update_fields=["pack_balance"])
+                await locked_receiver.save(update_fields=["pack_balance"])
+
+        if error:
+            logger.info(
+                "[COINS GIVE] %s (%s) -> %s (%s) failed: insufficient funds (amount=%s, balance=%s)",
+                interaction.user, interaction.user.id, member, member.id,
+                f"{amount:,}", f"{locked_sender.pack_balance:,}",
+            )
+            await interaction.response.send_message(error, ephemeral=True)
             return
 
-        wallet_balance[sender_id] = sender_balance - packs
-        wallet_balance[receiver_id] = wallet_balance.get(receiver_id, 0) + packs
-        log_channel = interaction.client.get_channel(PACKLY_LOG_CHANNEL_ID)
+        sender = locked_sender
+        receiver = locked_receiver
 
-        if log_channel:
-            log_embed = discord.Embed(
-                title="Packlys Give Log",
-                description=(
-                    f"Sender: {interaction.user.mention}\n"
-                    f"Receiver: {member.mention}\n"
-                    f"Amount: **{packs}** packly(s)\n\n"
-                    f"Sender New Balance: **{wallet_balance[sender_id]}**\n"
-                    f"Receiver New Balance: **{wallet_balance[receiver_id]}**"
-                ),
-                color=discord.Color.orange(),
-            )
-
-            log_embed.set_footer(text="FootballDex Packlys Logs")
-            await log_channel.send(embed=log_embed)
+        log_embed = discord.Embed(
+            title="Currency Transfer Log",
+            description=(
+                f"Sender: {interaction.user.mention}\n"
+                f"Receiver: {member.mention}\n"
+                f"Amount: **{amount:,}** coins\n\n"
+                f"Sender New Balance: **{sender.pack_balance:,}**\n"
+                f"Receiver New Balance: **{receiver.pack_balance:,}**"
+            ),
+            color=discord.Color.orange(),
+        )
+        log_embed.set_footer(text="FootballDex Economy Logs")
+        await send_log_embed(self.bot, COINS_LOG_CHANNEL_ID, log_embed)
 
         embed = discord.Embed(
-            title="Packlys Given!",
+            title="💸 Currency Transferred!",
             description=(
-                f"{interaction.user.mention} gave **{packs}** packly(s) to {member.mention}.\n\n"
-                f"**{interaction.user.name}** now has **{wallet_balance[sender_id]}** packly(s).\n"
-                f"**{member.name}** now has **{wallet_balance[receiver_id]}** packly(s)."
+                f"{interaction.user.mention} gave **{amount:,} coins** to {member.mention}.\n\n"
+                f"**{interaction.user.name}** now has **{sender.pack_balance:,} coins**.\n"
+                f"**{member.name}** now has **{receiver.pack_balance:,} coins**."
             ),
             color=discord.Color.green(),
         )
 
-        embed.set_footer(text="FootballDex Packlys")
+        embed.set_footer(text="FootballDex Economy")
         await interaction.response.send_message(
             content=f"{interaction.user.mention} {member.mention}", embed=embed
         )
 
-    @app_commands.command(name="leaderboard")
+    @app_commands.command(name="leaderboard", description="View the top 10 richest users")
+    @app_commands.guild_only()
     async def leaderboard(self, interaction: discord.Interaction["BallsDexBot"]):
-        """See the top 10 richest users with the most amount of packs!"""
+        """See the top 10 richest users with the most currency!"""
 
-        if not wallet_balance:
-            await interaction.response.send_message("No one has any packlys yet.", ephemeral=True)
+        top_players = await Player.filter(pack_balance__gt=0).order_by("-pack_balance").limit(10)
+
+        if not top_players:
+            logger.debug("[COINS LEADERBOARD] %s (%s) viewed an empty leaderboard",
+                         interaction.user, interaction.user.id)
+            await interaction.response.send_message("No one has any currency yet.", ephemeral=True)
             return
 
-        sorted_users = sorted(wallet_balance.items(), key=lambda x: x[1], reverse=True)[:10]
-        embed = discord.Embed(title="🤑 Packlys Leaderboard", color=discord.Color.gold())
+        logger.debug("[COINS LEADERBOARD] %s (%s) viewed the leaderboard",
+                     interaction.user, interaction.user.id)
+
+        embed = discord.Embed(title="🤑 Currency Leaderboard", color=discord.Color.gold())
         description = ""
 
-        for index, (user_id, balance) in enumerate(sorted_users, start=1):
-            user = interaction.guild.get_member(int(user_id))
-            username = user.name if user else f"<@{user_id}>"
-            description += f"**#{index}** — {username} • **{balance}** packly(s)\n"
+        for index, player in enumerate(top_players, start=1):
+            user = interaction.guild.get_member(int(player.discord_id))
+            username = user.name if user else f"<@{player.discord_id}>"
+            description += f"**#{index}** — {username} • **{player.pack_balance:,} coins**\n"
 
         embed.description = description
-        embed.set_footer(text="FootballDex Packlys")
+        embed.set_footer(text="FootballDex Economy")
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="wallet", description="Check your wallet balance")
     @app_commands.checks.cooldown(1, 10, key=lambda i: i.user.id)
     async def wallet(self, interaction: discord.Interaction["BallsDexBot"]):
-        user_id = str(interaction.user.id)
-        username = interaction.user.name
-
-        if user_id not in self.bot_walletturorial_seen:
-            tutorial_embed = discord.Embed(
-                title="Welcome To The Packlys Wallet Command!",
-                description=(
-                    "Use `/packs wallet` to check your packlys balance.\n"
-                    "- You start with 0 Packlys.\n"
-                    "- To get more packlys, you have to ask the owners of FootballDex to add them!\n"
-                    "- Join **[FootballDex](https://discord.gg/footballdex) to get free packlys!**\n"
-                    "- These packlys can be used for `/packs packlys` `/packs multipackly` and `/packs gamblepack`\n"
-                    "Enjoy!"
-                ),
-                color=discord.Color.gold(),
-            )
-            await interaction.response.send_message(embed=tutorial_embed, ephemeral=True)
-            self.bot_walletturorial_seen.add(user_id)
-            return 
-
-        balance = wallet_balance.get(user_id, 0)
+        player, _ = await Player.get_or_create(discord_id=str(interaction.user.id))
+        balance = player.pack_balance
+        logger.debug("[WALLET] %s (%s) checked balance: %s",
+                     interaction.user, interaction.user.id, f"{balance:,}")
         embed = discord.Embed(
-            title=f"{username}'s Wallet",
-            description=f"You currently have **{balance}** packly(s).",
+            title=f"🪙 {interaction.user.name}'s Wallet",
+            description=f"You currently have **{balance:,} coins**.",
             color=discord.Color.green(),
         )
         embed.set_footer(text="FootballDex Wallet")

@@ -16,8 +16,16 @@ HEIGHT = 2000
 RECTANGLE_WIDTH = WIDTH - 40
 RECTANGLE_HEIGHT = (HEIGHT // 5) * 2
 
-CORNERS = ((0, 181), (1428, 948))
+# Artwork box: (top-left), (bottom-right)
+# Taken from Canva: X=32.8, Y=219.2, W=1362.4, H=724.1
+CORNERS = ((33, 219), (1395, 943))
 artwork_size = [b - a for a, b in zip(*CORNERS)]
+
+# Header alignment: name starts at the artwork's left edge,
+# rating ends at the artwork's right edge, both on the same centre line.
+ART_LEFT, ART_TOP = CORNERS[0]
+ART_RIGHT = CORNERS[1][0]
+HEADER_Y = ART_TOP // 2  # vertical centre of the strip above the artwork
 
 # ===== TIP =====
 #
@@ -32,6 +40,7 @@ artwork_size = [b - a for a, b in zip(*CORNERS)]
 # use the "--help" flag to view all options.
 
 title_font = ImageFont.truetype(str(SOURCES_PATH / "Ethnocentric Rg.otf"), 80)
+rating_font = ImageFont.truetype(str(SOURCES_PATH / "TypoGraphica_demo.otf"), 115)  # bigger than title so it looks balanced
 capacity_name_font = ImageFont.truetype(str(SOURCES_PATH / "Akira Jimbo.ttf"), 110)
 capacity_description_font = ImageFont.truetype(str(SOURCES_PATH / "TypoGraphica_demo.otf"), 60)
 stats_font = ImageFont.truetype(str(SOURCES_PATH / "TypoGraphica_demo.otf"), 130)
@@ -45,12 +54,16 @@ def get_credit_color(image: Image.Image, region: tuple) -> tuple:
     brightness = sum(image.convert("L").getdata()) / image.width / image.height  # type: ignore
     return (0, 0, 0, 255) if brightness > 100 else (255, 255, 255, 255)
 
-    
-def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/media/", frame_overlay: Image.Image = None):
+
+def draw_card(
+    ball_instance: "BallInstance",
+    media_path: str = "./admin_panel/media/",
+    frame_overlay: Image.Image = None,
+):
     ball = ball_instance.countryball
     ball_health = (237, 115, 101, 255)
     ball_credits = ball.credits
-    
+
     if special_image := ball_instance.special_card:
         image = Image.open(media_path + special_image)
         if ball_instance.specialcard and ball_instance.specialcard.credits:
@@ -68,12 +81,15 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
     )
 
     draw = ImageDraw.Draw(image)
+
+    # Card name: left edge aligned with artwork's left edge
     draw.text(
-        (30, 30),
+        (ART_LEFT, HEADER_Y),
         ball.short_name or ball.country,
         font=title_font,
         stroke_width=3,
         stroke_fill=(0, 0, 0, 255),
+        anchor="lm",  # left edge + vertical middle
     )
     for i, line in enumerate(textwrap.wrap(f"CODE: {ball.capacity_name}", width=30)):
         draw.text(
@@ -92,15 +108,17 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
             stroke_width=1,
             stroke_fill=(0, 0, 0, 255),
         )
+
+    # Rating: right edge aligned with artwork's right edge, same height as the name
     rarity = ball_instance.countryball.rarity
     draw.text(
-    (1280, 10),
-    str(rarity),
-    font=stats_font,
-    fill=(255, 191, 0),
-    stroke_width=5,
-    stroke_fill=(0, 0, 0, 255),
-    anchor="ra",
+        (ART_RIGHT, HEADER_Y),
+        str(rarity),
+        font=rating_font,
+        fill=(255, 191, 0),
+        stroke_width=3,
+        stroke_fill=(0, 0, 0, 255),
+        anchor="rm",  # right edge + vertical middle
     )
     draw.text(
         (301, 1615),
@@ -120,7 +138,7 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
         anchor="ra",
     )
     draw.text(
-        (30, 1870),
+        (ART_LEFT, 1870),  # left edge aligned with the artwork's left edge
         # Modifying the line below is breaking the licence as you are removing credits
         # If you don't want to receive a DMCA, just don't
         "Property & Licensed by El Laggron\n" f"Owners: Alfie,Snape.Thom",
@@ -128,6 +146,8 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
         fill=(230, 230, 230, 255),
         stroke_width=0,
         stroke_fill=(255, 255, 255, 255),
+        anchor="la",  # left edge + top
+        align="left",
     )
 
     artwork = Image.open(media_path + ball.collection_card).convert("RGBA")

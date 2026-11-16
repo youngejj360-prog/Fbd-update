@@ -161,11 +161,14 @@ class BallInstanceTransformer(ModelTransformer[BallInstance]):
         # checking if the ball does belong to user, and a custom ID wasn't forced
         if item.player.discord_id != interaction.user.id:
             raise ValidationError(f"That {settings.collectible_name} doesn't belong to you.")
+        if not item.is_tradeable:
+            raise ValidationError(f"That {settings.collectible_name} is untradable or currently listed on the transfer market.")
 
     async def get_options(
         self, interaction: Interaction["BallsDexBot"], value: str
     ) -> list[app_commands.Choice[int]]:
-        balls_queryset = BallInstance.filter(player__discord_id=interaction.user.id)
+        balls_queryset = BallInstance.filter(player__discord_id=interaction.user.id, tradeable=True)
+
 
         if (special := getattr(interaction.namespace, "special", None)) and special.isdigit():
             balls_queryset = balls_queryset.filter(special_id=int(special))

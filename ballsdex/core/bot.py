@@ -488,7 +488,7 @@ class BallsDexBot(commands.AutoShardedBot):
                     " You need those permissions to run this command."
                 )
                 return
-
+            log.warning(f"Unhandled CheckFailure swallowed silently: {error!r}")
             return
 
         if isinstance(error, app_commands.TransformerError):

@@ -34,6 +34,49 @@ if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
 
 
+class DeleteConfirmModal(discord.ui.Modal, title="Confirm Data Deletion"):
+    confirmation = discord.ui.TextInput(
+        label='Type "DELETE" to confirm',
+        placeholder="DELETE",
+        min_length=6,
+        max_length=6,
+        required=True,
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.confirmed = False
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.confirmation.value.strip().upper() == "DELETE":
+            self.confirmed = True
+            await interaction.response.defer()
+        else:
+            self.confirmed = False
+            await interaction.response.send_message(
+                "Confirmation text didn't match. Data was NOT deleted.", ephemeral=True
+            )
+        self.stop()
+
+
+class ConfirmDeleteButton(discord.ui.View):
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(timeout=60)
+        self.interaction = interaction
+        self.modal: DeleteConfirmModal | None = None
+
+    @discord.ui.button(label="I understand, delete my data", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        modal = DeleteConfirmModal()
+        self.modal = modal
+        await interaction.response.send_modal(modal)
+        # wait for the user to actually submit the modal before letting
+        # delete() proceed - previously we stopped the view immediately
+        # after opening the modal, so it always read confirmed=False
+        await modal.wait()
+        self.stop()
+
+
 class Player(commands.GroupCog):
     """
     Manage your account settings.
@@ -221,15 +264,22 @@ class Player(commands.GroupCog):
         """
         Delete your player data.
         """
-        view = ConfirmChoiceView(interaction)
+        view = ConfirmDeleteButton(interaction)
         await interaction.response.send_message(
-            "Are you sure you want to delete your player data?", view=view, ephemeral=True
+            "⚠️ This will **permanently wipe your entire list**. This cannot be undone.\n"
+            "Click the button below, then type `DELETE` when prompted to confirm.",
+            view=view,
+            ephemeral=True,
         )
-        await view.wait()
-        if view.value is None or not view.value:
+        timed_out = await view.wait()
+        if timed_out or view.modal is None:
             return
+        if not view.modal.confirmed:
+            return
+
         player, _ = await PlayerModel.get_or_create(discord_id=interaction.user.id)
         await player.delete()
+        await interaction.followup.send("Your data has been deleted.", ephemeral=True)
 
     @friend.command(name="add")
     async def friend_add(

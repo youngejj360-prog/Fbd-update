@@ -86,6 +86,26 @@ class Player(models.Model):
     trade_cooldown_policy = models.SmallIntegerField(
         choices=TradeCooldownPolicy.choices, help_text="To bypass or not the trade cooldown"
     )
+    pack_balance = models.IntegerField(
+        default=0,
+        help_text="Persistent economy currency balance, spent on packs and transfer market. "
+        "Survives bot restarts.",
+    )
+    market_dm_enabled = models.BooleanField(
+        default=True,
+        help_text="DM the player when one of their transfer market listings sells",
+    )
+    daily_window_start = models.DateTimeField(
+        blank=True,
+        null=True,
+        help_text="Start of the current 24h /packs daily window. Null means no window is open.",
+    )
+    daily_claims_used = models.SmallIntegerField(
+        default=0, help_text="Daily pack uses spent in the current daily window"
+    )
+    last_weekly_claim = models.DateTimeField(
+        blank=True, null=True, help_text="When the last successful /packs weekly claim happened"
+    )
     extra_data = models.JSONField(blank=True, default=dict)
 
     def is_blacklisted(self) -> bool:
@@ -100,10 +120,9 @@ class Player(models.Model):
         return self.discord_id in blacklist
 
     def __str__(self) -> str:
-        return (
-            f"{'\N{NO MOBILE PHONES} ' if self.is_blacklisted() else ''}#"
-            f"{self.pk} ({self.discord_id})"
-        )
+        prefix = "🚫 " if self.is_blacklisted() else ""
+        return f"{prefix}#{self.pk} ({self.discord_id})"
+
 
     class Meta:
         managed = True
@@ -126,7 +145,12 @@ class Economy(models.Model):
 class Regime(models.Model):
     name = models.CharField(max_length=64)
     background = models.ImageField(max_length=200, help_text="1428x2000 PNG image")
-
+    match_card = models.ImageField(
+        max_length=200,
+        blank=True,
+        null=True,
+        help_text="Card frame image used on the Starting XI match pitch (transparent PNG)",
+    )
     def __str__(self) -> str:
         return self.name
 
@@ -177,11 +201,36 @@ class Special(models.Model):
         db_table = "special"
 
 
+class Position(models.TextChoices):
+    NA = "N/A", "Not Assigned"
+    GK = "GK", "Goalkeeper"
+    CB = "CB", "Centre-Back"
+    LB = "LB", "Left-Back"
+    RB = "RB", "Right-Back"
+    LWB = "LWB", "Left Wing-Back"
+    RWB = "RWB", "Right Wing-Back"
+    CDM = "CDM", "Defensive Midfielder"
+    CM = "CM", "Central Midfielder"
+    CAM = "CAM", "Attacking Midfielder"
+    LM = "LM", "Left Midfielder"
+    RM = "RM", "Right Midfielder"
+    LW = "LW", "Left Winger"
+    RW = "RW", "Right Winger"
+    ST = "ST", "Striker"
+    CF = "CF", "Centre-Forward"
+
+
 class Ball(models.Model):
     country = models.CharField(unique=True, max_length=48, verbose_name="Name")
     health = models.IntegerField(help_text="Ball health stat")
     attack = models.IntegerField(help_text="Ball attack stat")
     rarity = models.FloatField(help_text="Rarity of this ball")
+    position = models.CharField(
+        max_length=4,
+        choices=Position.choices,
+        default=Position.NA,
+        help_text="Footballer's position, used for the Starting XI match system",
+    )
     emoji_id = models.BigIntegerField(help_text="Emoji ID for this ball")
     wild_card = models.ImageField(
         max_length=200,
@@ -218,8 +267,7 @@ class Ball(models.Model):
     )
     hidden_from_packs = models.BooleanField(
         default=False,
-        help_text="If enabled, this footballer is excluded from pack draws that check "
-        "this flag (currently: /packs multipackly)",
+        help_text="If enabled, this footballer is excluded from shop pack draws.",
     )
     hidden_from_spawn = models.BooleanField(
         default=False,
@@ -432,3 +480,328 @@ class Block(models.Model):
     class Meta:
         managed = True
         db_table = "block"
+
+
+class XiTeam(models.Model):
+    """A saved Starting XI team, built via the /xi command group."""
+
+    player = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="xi_teams")
+    player_id: int
+    name = models.CharField(max_length=32, help_text="Name given to this saved team")
+    formation = models.CharField(max_length=16, default="4-3-3")
+    tactic = models.CharField(max_length=16, default="Balanced")
+    slots = models.JSONField(
+        default=dict,
+        help_text=(
+            "Maps slot index (0-10, 0 is always GK) to the BallInstance id "
+            "placed in that slot."
+        ),
+    )
+    is_active = models.BooleanField(
+        default=False, help_text="Whether this is the player's active match team"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+    updated_at = models.DateTimeField(auto_now=True, editable=False)
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.player_id})"
+
+    class Meta:
+        managed = True
+        db_table = "xiteam"
+        unique_together = ("player", "name")
+
+
+class MatchGame(models.Model):
+    """A single simulated Starting XI match between two players."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DECLINED = "declined", "Declined"
+        EXPIRED = "expired", "Expired"
+        COMPLETED = "completed", "Completed"
+
+    guild_id = models.BigIntegerField(help_text="Discord guild ID the match was played in")
+    channel_id = models.BigIntegerField(null=True, blank=True)
+    player1 = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="matches_as_p1")
+    player1_id: int
+    player2 = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="matches_as_p2")
+    player2_id: int
+    team1 = models.ForeignKey(XiTeam, on_delete=models.SET_NULL, null=True, related_name="+")
+    team1_id: int | None
+    team2 = models.ForeignKey(XiTeam, on_delete=models.SET_NULL, null=True, related_name="+")
+    team2_id: int | None
+    score1 = models.SmallIntegerField(default=0)
+    score2 = models.SmallIntegerField(default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    created_at = models.DateTimeField(auto_now_add=True, editable=False)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self) -> str:
+        return f"Match #{self.pk}: {self.player1_id} vs {self.player2_id}"
+
+    class Meta:
+        managed = True
+        db_table = "matchgame"
+
+
+class MatchEvent(models.Model):
+    """A single narrated event (goal, miss, save, card...) inside a MatchGame."""
+
+    class EventType(models.TextChoices):
+        GOAL = "goal", "Goal"
+        MISS = "miss", "Miss"
+        SAVE = "save", "Save"
+        CARD = "card", "Card"
+        FOUL = "foul", "Foul"
+
+    match = models.ForeignKey(MatchGame, on_delete=models.CASCADE, related_name="events")
+    match_id: int
+    minute = models.SmallIntegerField()
+    event_type = models.CharField(max_length=8, choices=EventType.choices)
+    team = models.ForeignKey(XiTeam, on_delete=models.SET_NULL, null=True, related_name="+")
+    team_id: int | None
+    ball_instance = models.ForeignKey(
+        BallInstance, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    ball_instance_id: int | None
+    related_ball_instance = models.ForeignKey(
+        BallInstance, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    related_ball_instance_id: int | None
+    description = models.TextField()
+    order = models.SmallIntegerField(default=0, help_text="Tie-break ordering within a minute")
+
+    class Meta:
+        managed = True
+        db_table = "matchevent"
+        ordering = ["minute", "order"]
+
+
+class PackType(models.Model):
+    name = models.CharField(max_length=64, unique=True, help_text="Name of the pack")
+    description = models.CharField(max_length=256, default="", blank=True)
+    cost = models.IntegerField(default=1000, help_text="Currency cost per pack")
+    rarity = models.CharField(max_length=32, default="Common", help_text="Rarity tier")
+    card_count = models.IntegerField(default=1, help_text="Number of cards granted per pack")
+    daily_limit = models.IntegerField(default=10, help_text="Daily purchase/opening limit per user")
+    is_permanent = models.BooleanField(default=False, help_text="Is permanent default shop pack")
+    active = models.BooleanField(default=True, help_text="Available in shop")
+    special_event = models.ForeignKey(
+        "Special", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    min_rarity = models.FloatField(default=0.0)
+    max_rarity = models.FloatField(default=100.0)
+    emoji = models.CharField(
+        max_length=20,
+        blank=True,
+        null=True,
+        help_text="Either a unicode character or a Discord emoji ID, shown next to this pack",
+    )
+    special_chance_modifier = models.FloatField(
+        default=1.0,
+        help_text=(
+            "Multiplier applied to each active special's roll chance when opening this pack "
+            "(1.0 = normal odds, 0 = never, 2.0 = double odds). Ignored if special_event is set."
+        ),
+    )
+    expires_at = models.DateTimeField(
+        blank=True,
+        null=True,
+        help_text="If set, this pack stops being purchasable after this time (already-owned packs can still be opened)",
+    )
+    rarity_weight_min = models.FloatField(
+        default=1.0,
+        help_text=(
+            "Draw weight given to the ball at this pack's min_rarity edge (the rarest ball "
+            "in its pool). Weight scales smoothly up to rarity_weight_max at max_rarity."
+        ),
+    )
+    rarity_weight_max = models.FloatField(
+        default=100.0,
+        help_text=(
+            "Draw weight given to the ball at this pack's max_rarity edge (the most common "
+            "ball in its pool). Higher relative to rarity_weight_min = rarer balls pulled less."
+        ),
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = True
+        db_table = "packtype"
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.rarity})"
+
+
+class UserPack(models.Model):
+    player = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="user_packs")
+    pack_type = models.ForeignKey(PackType, on_delete=models.CASCADE, related_name="user_inventories")
+    quantity = models.IntegerField(default=0)
+
+    class Meta:
+        managed = True
+        db_table = "userpack"
+        unique_together = ("player", "pack_type")
+
+    def __str__(self) -> str:
+        return f"{self.player_id} - {self.pack_type_id}: {self.quantity}"
+
+
+class UserPackDailyUsage(models.Model):
+    player = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="+")
+    pack_type = models.ForeignKey(PackType, on_delete=models.CASCADE, related_name="+")
+    bought_count = models.IntegerField(default=0)
+    last_reset_date = models.DateField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = "userpackdailyusage"
+        unique_together = ("player", "pack_type")
+
+
+class MarketListing(models.Model):
+    """One row per time a card is put on the transfer market.
+
+    ball_instance is a ForeignKey (not OneToOne) so a card can be listed again after a
+    previous listing was sold, removed or expired. The partial unique constraint below
+    still guarantees at most one ACTIVE listing per card.
+    """
+
+    seller = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="market_listings")
+    ball_instance = models.ForeignKey(
+        BallInstance, on_delete=models.CASCADE, related_name="market_listings"
+    )
+    buyer = models.ForeignKey(
+        Player,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="market_purchases",
+    )
+    price = models.IntegerField(help_text="Price in currency")
+    fee = models.IntegerField(default=0, help_text="Fee taken from the seller when it sold")
+    status = models.CharField(
+        max_length=32,
+        default="ACTIVE",
+        help_text="ACTIVE, SOLD, REMOVED, EXPIRED or CANCELLED (set CANCELLED to force-cancel)",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    removed_at = models.DateTimeField(null=True, blank=True)
+    sold_at = models.DateTimeField(null=True, blank=True)
+    card_unlocked = models.BooleanField(
+        default=False,
+        help_text="Whether the card's tradeable lock was released after this listing ended",
+    )
+
+    class Meta:
+        managed = True
+        db_table = "marketlisting"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["ball_instance"],
+                condition=models.Q(status="ACTIVE"),
+                name="marketlisting_one_active_per_card",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"Listing #{self.pk}: Card #{self.ball_instance_id} for {self.price} currency"
+
+
+# ---------------------------------------------------------------------------
+# Append this whole block to the end of admin_panel/bd_models/models.py
+# ---------------------------------------------------------------------------
+#
+# Legacy (Season 1 archive) models — physically separate tables.
+# Populated once by `python manage.py archive_legacy_season`.
+# Read-only by convention: nothing in the live bot/panel code writes to
+# these after the archive command runs. They exist purely so players can
+# still look up what they owned in Season 1, and so Season 1 data can never
+# collide with, or be picked up by, Season 2's spawn/pack/market/trade logic
+# — those all query the live Ball/BallInstance tables exclusively.
+
+
+class LegacyBall(models.Model):
+    """Frozen snapshot of a Season 1 Ball row, keyed by its original id.
+
+    Fields are copied by value at archive time (not FK'd to the live Ball
+    table), because the live Ball table gets wiped and repopulated with
+    Season 2's roster — a live FK would break or silently repoint once that
+    happens.
+    """
+
+    original_id = models.IntegerField(unique=True, help_text="Ball.id in Season 1")
+    country = models.CharField(max_length=48)
+    health = models.IntegerField()
+    attack = models.IntegerField()
+    rarity = models.FloatField()
+    position = models.CharField(max_length=4, default=Position.NA)
+    regime = models.ForeignKey(
+        "bd_models.Regime", on_delete=models.CASCADE, related_name="+", null=True,
+    )
+    economy = models.ForeignKey(
+        "bd_models.Economy", on_delete=models.SET_NULL, related_name="+", blank=True, null=True,
+    )
+    emoji_id = models.BigIntegerField()
+    wild_card = models.ImageField(max_length=200, blank=True, null=True)
+    collection_card = models.ImageField(max_length=200, blank=True, null=True)
+    credits = models.CharField(max_length=64)
+    capacity_name = models.CharField(max_length=64)
+    capacity_description = models.CharField(max_length=256)
+    capacity_logic = models.JSONField(blank=True, default=dict)
+    short_name = models.CharField(max_length=24, blank=True, null=True)
+    created_at = models.DateTimeField(blank=True, null=True, help_text="Original Ball.created_at")
+    archived_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = True
+        db_table = "legacyball"
+        verbose_name = "Legacy Ball (Season 1)"
+        verbose_name_plural = "Legacy Balls (Season 1)"
+
+    def __str__(self) -> str:
+        return f"[S1] {self.country}"
+
+    @admin.display(description="Current collection card")
+    def collection_image(self) -> SafeText:
+        return image_display(str(self.collection_card))
+
+
+class LegacyBallInstance(models.Model):
+    """Frozen snapshot of a Season 1 BallInstance row.
+
+    `player` stays a live FK — players/accounts persist across seasons, only
+    their card ownership gets archived. `legacy_ball` points at the frozen
+    LegacyBall snapshot, never the live Ball table.
+    """
+
+    original_id = models.IntegerField(unique=True, help_text="BallInstance.id in Season 1")
+    catch_date = models.DateTimeField()
+    health_bonus = models.IntegerField()
+    attack_bonus = models.IntegerField()
+    legacy_ball = models.ForeignKey(
+        LegacyBall, on_delete=models.CASCADE, related_name="instances"
+    )
+    legacy_ball_id: int
+    player = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="legacy_instances")
+    player_id: int
+    favorite = models.BooleanField(default=False)
+    special = models.ForeignKey(
+        Special, on_delete=models.SET_NULL, blank=True, null=True, related_name="+"
+    )
+    special_id: int | None
+    server_id = models.BigIntegerField(blank=True, null=True)
+    extra_data = models.JSONField(blank=True, default=dict)
+    archived_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = True
+        db_table = "legacyballinstance"
+        verbose_name = "Legacy Card Instance (Season 1)"
+        verbose_name_plural = "Legacy Card Instances (Season 1)"
+        indexes = [models.Index(fields=("player",))]
+
+    def __str__(self) -> str:
+        return f"[S1] #{self.original_id:0X} {self.legacy_ball.country}"

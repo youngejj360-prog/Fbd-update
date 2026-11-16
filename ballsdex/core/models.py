@@ -80,9 +80,12 @@ class GuildConfig(models.Model):
 class Regime(models.Model):
     name = fields.CharField(max_length=64)
     background = fields.CharField(max_length=200, description="1428x2000 PNG image")
-
-    def __str__(self):
-        return self.name
+    match_card = fields.CharField(
+        max_length=200,
+        null=True,
+        default=None,
+        description="Card frame image used on the Starting XI match pitch",
+    )
 
 
 class Economy(models.Model):
@@ -159,6 +162,11 @@ class Ball(models.Model):
         description="Rarity of this ball. "
         "Higher number means more likely to spawn, 0 is unspawnable."
     )
+    position = fields.CharField(
+        max_length=4,
+        default="N/A",
+        description="Footballer's position, used for the Starting XI match system",
+    )
     enabled = fields.BooleanField(
         default=True, description="Disabled balls will never spawn or show up in completion."
     )
@@ -167,8 +175,7 @@ class Ball(models.Model):
     )
     hidden_from_packs = fields.BooleanField(
         default=False,
-        description="If enabled, this footballer is excluded from pack draws that check "
-        "this flag (currently: /packs multipackly)",
+        description="If enabled, this footballer is excluded from shop pack draws.",
     )
     hidden_from_spawn = fields.BooleanField(
         default=False,
@@ -223,7 +230,7 @@ class BallInstance(models.Model):
     trade_player_id: int
 
     ball: fields.ForeignKeyRelation[Ball] = fields.ForeignKeyField("models.Ball")
-    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyRelation(
+    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
         "models.Player", related_name="balls"
     )  # type: ignore
     catch_date = fields.DatetimeField(auto_now_add=True)
@@ -481,6 +488,23 @@ class Player(models.Model):
         description="How you want to handle trade accept cooldown",
         default=TradeCooldownPolicy.COOLDOWN,
     )
+    pack_balance = fields.IntField(
+        default=0,
+        description="Persistent economy currency balance, spent on packs and transfer market. "
+        "Survives bot restarts.",
+    )
+    market_dm_enabled = fields.BooleanField(default=True)
+    daily_window_start = fields.DatetimeField(
+        null=True,
+        default=None,
+        description="Start of the current 24h /packs daily window. Null means no window is open.",
+    )
+    daily_claims_used = fields.SmallIntField(
+        default=0, description="Daily pack uses spent in the current daily window"
+    )
+    last_weekly_claim = fields.DatetimeField(
+        null=True, default=None, description="When the last successful /packs weekly claim happened"
+    )
     extra_data = fields.JSONField(default=dict)
     balls: fields.BackwardFKRelation[BallInstance]
 
@@ -614,3 +638,475 @@ class Block(models.Model):
 
     def __str__(self) -> str:
         return str(self.pk)
+
+
+class XiTeam(models.Model):
+    """A saved Starting XI team, built via the /xi command group."""
+
+    id: int
+    player_id: int
+
+    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="xi_teams"
+    )
+    name = fields.CharField(max_length=32, description="Name given to this saved team")
+    formation = fields.CharField(max_length=16, default="4-3-3")
+    tactic = fields.CharField(max_length=16, default="Balanced")
+    slots = fields.JSONField(
+        default=dict,
+        description=(
+            "Maps slot index (0-10, 0 is always GK) to the BallInstance id placed in that slot."
+        ),
+    )
+    is_active = fields.BooleanField(
+        default=False, description="Whether this is the player's active match team"
+    )
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "xiteam"
+        unique_together = ("player", "name")
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.player_id})"
+
+
+class MatchGame(models.Model):
+    """A single simulated Starting XI match between two players."""
+
+    id: int
+    player1_id: int
+    player2_id: int
+    team1_id: int | None
+    team2_id: int | None
+
+    guild_id = fields.BigIntField(description="Discord guild ID the match was played in")
+    channel_id = fields.BigIntField(null=True)
+    player1: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="matches_as_p1"
+    )
+    player2: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="matches_as_p2"
+    )
+    team1: fields.ForeignKeyRelation[XiTeam] | None = fields.ForeignKeyField(
+        "models.XiTeam", null=True, on_delete=fields.SET_NULL, related_name="matches_as_team1"
+    )
+    team2: fields.ForeignKeyRelation[XiTeam] | None = fields.ForeignKeyField(
+        "models.XiTeam", null=True, on_delete=fields.SET_NULL, related_name="matches_as_team2"
+    )
+    score1 = fields.SmallIntField(default=0)
+    score2 = fields.SmallIntField(default=0)
+    status = fields.CharField(max_length=16, default="pending")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    completed_at = fields.DatetimeField(null=True)
+
+    events: fields.ReverseRelation["MatchEvent"]
+
+    class Meta:
+        table = "matchgame"
+
+    def __str__(self) -> str:
+        return f"Match #{self.pk}: {self.player1_id} vs {self.player2_id}"
+
+
+class MatchEvent(models.Model):
+    """A single narrated event (goal, miss, save, card...) inside a MatchGame."""
+
+    id: int
+    match_id: int
+    team_id: int | None
+    ball_instance_id: int | None
+    related_ball_instance_id: int | None
+
+    match: fields.ForeignKeyRelation[MatchGame] = fields.ForeignKeyField(
+        "models.MatchGame", related_name="events"
+    )
+    minute = fields.SmallIntField()
+    event_type = fields.CharField(max_length=8)
+    team: fields.ForeignKeyRelation[XiTeam] | None = fields.ForeignKeyField(
+        "models.XiTeam", null=True, on_delete=fields.SET_NULL, related_name="match_events"
+    )
+    ball_instance: fields.ForeignKeyRelation[BallInstance] | None = fields.ForeignKeyField(
+        "models.BallInstance", null=True, on_delete=fields.SET_NULL,
+        related_name="match_events_as_scorer"
+    )
+    related_ball_instance: fields.ForeignKeyRelation[BallInstance] | None = fields.ForeignKeyField(
+        "models.BallInstance", null=True, on_delete=fields.SET_NULL,
+        related_name="match_events_as_related"
+    )
+    description = fields.TextField()
+    order = fields.SmallIntField(default=0, description="Tie-break ordering within a minute")
+
+    class Meta:
+        table = "matchevent"
+        ordering = ["minute", "order"]
+
+
+class PackType(models.Model):
+    """
+    Defines a pack available in the shop or created by administrators.
+    """
+
+    id: int
+    name = fields.CharField(max_length=64, unique=True, description="Name of the pack")
+    description = fields.CharField(
+        max_length=256, default="", description="Description displayed in shop"
+    )
+    cost = fields.IntField(default=1000, description="Currency cost per pack")
+    rarity = fields.CharField(max_length=32, default="Common", description="Rarity tier")
+    card_count = fields.IntField(default=1, description="Number of cards granted per pack opened")
+    daily_limit = fields.IntField(
+        default=10, description="Daily limit per user for buying/opening this pack"
+    )
+    is_permanent = fields.BooleanField(
+        default=False, description="Whether this is a permanent default shop pack"
+    )
+    active = fields.BooleanField(
+        default=True, description="Controls whether pack is available in shop"
+    )
+    special_event: fields.ForeignKeyRelation[Special] | None = fields.ForeignKeyField(
+        "models.Special", null=True, default=None, on_delete=fields.SET_NULL
+    )
+    min_rarity = fields.FloatField(default=0.0, description="Min rarity filter for drop pool")
+    max_rarity = fields.FloatField(default=100.0, description="Max rarity filter for drop pool")
+    emoji = fields.CharField(
+        max_length=20,
+        null=True,
+        default=None,
+        description="Either a unicode character or a Discord emoji ID, shown next to this pack",
+    )
+    special_chance_modifier = fields.FloatField(
+        default=1.0,
+        description=(
+            "Multiplier applied to each active special's roll chance when opening this pack "
+            "(1.0 = normal odds, 0 = never, 2.0 = double odds). Ignored if special_event is set."
+        ),
+    )
+    expires_at = fields.DatetimeField(
+        null=True,
+        default=None,
+        description="If set, this pack stops being purchasable after this time (already-owned packs can still be opened)",
+    )
+    rarity_weight_min = fields.FloatField(
+        default=1.0,
+        description=(
+            "Draw weight given to the ball at this pack's min_rarity edge (the rarest ball "
+            "in its pool). Weight scales smoothly up to rarity_weight_max at max_rarity."
+        ),
+    )
+    rarity_weight_max = fields.FloatField(
+        default=100.0,
+        description=(
+            "Draw weight given to the ball at this pack's max_rarity edge (the most common "
+            "ball in its pool). Higher relative to rarity_weight_min = rarer balls pulled less."
+        ),
+    )
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "packtype"
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.rarity})"
+
+
+class UserPack(models.Model):
+    """
+    Represents untradable packs owned by a player.
+    """
+
+    id: int
+    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="user_packs", on_delete=fields.CASCADE
+    )
+    pack_type: fields.ForeignKeyRelation[PackType] = fields.ForeignKeyField(
+        "models.PackType", related_name="user_inventories", on_delete=fields.CASCADE
+    )
+    quantity = fields.IntField(default=0)
+
+    class Meta:
+        table = "userpack"
+        unique_together = ("player", "pack_type")
+
+    def __str__(self) -> str:
+        return f"{self.player_id} - {self.pack_type_id}: {self.quantity}"
+
+
+class UserPackDailyUsage(models.Model):
+    """
+    Tracks daily purchase/opening usage per pack type per player.
+    """
+
+    id: int
+    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="pack_daily_usages", on_delete=fields.CASCADE
+    )
+    pack_type: fields.ForeignKeyRelation[PackType] = fields.ForeignKeyField(
+        "models.PackType", related_name="daily_usages", on_delete=fields.CASCADE
+    )
+    bought_count = fields.IntField(default=0)
+    last_reset_date = fields.DateField(auto_now=True)
+
+    class Meta:
+        table = "userpackdailyusage"
+        unique_together = ("player", "pack_type")
+
+
+class MarketListing(models.Model):
+    """
+    Represents a footballer card listed on the virtual transfer market.
+    """
+
+    id: int
+    seller_id: int
+    ball_instance_id: int
+    buyer_id: int | None
+
+    seller: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="market_listings", on_delete=fields.CASCADE
+    )
+    # ForeignKey (not OneToOne): a card can be relisted after an earlier listing ended.
+    # "At most one ACTIVE listing per card" is enforced by a partial unique index in the DB
+    # (see Django migration 0022), which Tortoise can't express.
+    ball_instance: fields.ForeignKeyRelation[BallInstance] = fields.ForeignKeyField(
+        "models.BallInstance", related_name="market_listings", on_delete=fields.CASCADE
+    )
+    buyer: fields.ForeignKeyRelation[Player] | None = fields.ForeignKeyField(
+        "models.Player",
+        related_name="market_purchases",
+        null=True,
+        default=None,
+        on_delete=fields.SET_NULL,
+    )
+    price = fields.IntField(description="Price in currency")
+    fee = fields.IntField(default=0, description="Fee taken from the seller when it sold")
+    status = fields.CharField(
+        max_length=32,
+        default="ACTIVE",
+        description="ACTIVE, SOLD, REMOVED, EXPIRED or CANCELLED (set CANCELLED to force-cancel)",
+    )
+    created_at = fields.DatetimeField(auto_now_add=True)
+    expires_at = fields.DatetimeField(null=True, default=None)
+    removed_at = fields.DatetimeField(null=True, default=None)
+    sold_at = fields.DatetimeField(null=True, default=None)
+    card_unlocked = fields.BooleanField(
+        default=False,
+        description="Whether the card's tradeable lock was released after this listing ended",
+    )
+
+    class Meta:
+        table = "marketlisting"
+        indexes = [
+            PostgreSQLIndex(fields=("status",)),
+            PostgreSQLIndex(fields=("seller_id",)),
+        ]
+
+    def __str__(self) -> str:
+        return f"Listing #{self.pk}: Card #{self.ball_instance_id} for {self.price} currency"
+        # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Replaces the earlier LegacyBall/LegacyBallInstance block. If you already
+# pasted the previous version into ballsdex/core/models.py, delete that
+# block and paste this one in its place.
+# ---------------------------------------------------------------------------
+#
+# Read-only mirror of legacyball / legacyballinstance (created by Django
+# migrations 0016 + 0019). LegacyBallInstance intentionally exposes the
+# same attack/health/countryball/specialcard/draw_card/prepare_for_message
+# surface as BallInstance so it can be dropped into the same paginator UI
+# without that UI needing to know it's looking at archived data.
+#
+# What's deliberately NOT here, because Season 1 never tracked it or it's
+# not meaningful for read-only archived data: trade_player / lock /
+# tradeable / is_tradeable. If a card shows up in legacy, it's just
+# something to look at.
+
+
+class LegacyBall(models.Model):
+    id: int
+    regime_id: int
+    economy_id: int | None
+
+    original_id = fields.IntField(unique=True, description="Ball.id in Season 1")
+    country = fields.CharField(max_length=48)
+    health = fields.IntField()
+    attack = fields.IntField()
+    rarity = fields.FloatField()
+    position = fields.CharField(max_length=4, default="N/A")
+    regime: fields.ForeignKeyRelation[Regime] = fields.ForeignKeyField(
+        "models.Regime", related_name="+"
+    )
+    economy: fields.ForeignKeyRelation[Economy] | None = fields.ForeignKeyField(
+        "models.Economy", null=True, default=None, on_delete=fields.SET_NULL, related_name="+"
+    )
+    emoji_id = fields.BigIntField()
+    wild_card = fields.CharField(max_length=200, null=True)
+    collection_card = fields.CharField(max_length=200, null=True)
+    credits = fields.CharField(max_length=64)
+    capacity_name = fields.CharField(max_length=64)
+    capacity_description = fields.CharField(max_length=256)
+    capacity_logic = fields.JSONField(default=dict)
+    short_name = fields.CharField(max_length=24, null=True)
+    created_at = fields.DatetimeField(null=True, description="Original Ball.created_at")
+    archived_at = fields.DatetimeField(auto_now_add=True)
+
+    instances: fields.BackwardFKRelation["LegacyBallInstance"]
+
+    class Meta:
+        table = "legacyball"
+
+    def __str__(self) -> str:
+        return f"[S1] {self.country}"
+
+    @property
+    def cached_regime(self) -> Regime:
+        # unlike live Ball, no global cache dict — archived data is read
+        # rarely enough that this doesn't need the same optimization
+        return self.regime
+
+    @property
+    def cached_economy(self) -> Economy | None:
+        return self.economy
+
+
+class LegacyBallInstance(models.Model):
+    id: int
+    legacy_ball_id: int
+    player_id: int
+    special_id: int | None
+
+    original_id = fields.IntField(unique=True, description="BallInstance.id in Season 1")
+    catch_date = fields.DatetimeField()
+    health_bonus = fields.IntField(default=0)
+    attack_bonus = fields.IntField(default=0)
+    legacy_ball: fields.ForeignKeyRelation[LegacyBall] = fields.ForeignKeyField(
+        "models.LegacyBall", related_name="instances"
+    )
+    player: fields.ForeignKeyRelation[Player] = fields.ForeignKeyField(
+        "models.Player", related_name="legacy_balls"
+    )
+    favorite = fields.BooleanField(default=False)
+    special: fields.ForeignKeyRelation[Special] | None = fields.ForeignKeyField(
+        "models.Special", null=True, default=None, on_delete=fields.SET_NULL
+    )
+    server_id = fields.BigIntField(null=True)
+    extra_data = fields.JSONField(default=dict)
+    archived_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "legacyballinstance"
+
+    # ---- everything below mirrors BallInstance's read-facing surface ----
+
+    @property
+    def countryball(self) -> LegacyBall:
+        return self.legacy_ball
+
+    @property
+    def specialcard(self) -> Special | None:
+        return specials.get(self.special_id, self.special)
+
+    @property
+    def attack(self) -> int:
+        bonus = int(self.countryball.attack * self.attack_bonus * 0.01)
+        return self.countryball.attack + bonus
+
+    @property
+    def health(self) -> int:
+        bonus = int(self.countryball.health * self.health_bonus * 0.01)
+        return self.countryball.health + bonus
+
+    @property
+    def special_card(self) -> str | None:
+        if self.specialcard:
+            return self.specialcard.background or self.countryball.collection_card
+
+    def __str__(self) -> str:
+        return self.to_string()
+
+    def to_string(self, bot: discord.Client | None = None) -> str:
+        emotes = ""
+        if self.favorite:
+            emotes += settings.favorited_collectible_emoji
+        if emotes:
+            emotes += " "
+        if self.specialcard:
+            emotes += self.special_emoji(bot)
+        country = (
+            self.countryball.country
+            if isinstance(self.countryball, LegacyBall)
+            else f"<LegacyBall {self.legacy_ball_id}>"
+        )
+        return f"[S1] {emotes}#{self.original_id:0X} {country}"
+
+    def special_emoji(self, bot: discord.Client | None, use_custom_emoji: bool = True) -> str:
+        if self.specialcard:
+            if not use_custom_emoji:
+                return "⚡ "
+            special_emoji = ""
+            try:
+                emoji_id = int(self.specialcard.emoji)
+                special_emoji = bot.get_emoji(emoji_id) if bot else "⚡ "
+            except ValueError:
+                special_emoji = self.specialcard.emoji
+            except TypeError:
+                return ""
+            if special_emoji:
+                return f"{special_emoji} "
+        return ""
+
+    def description(
+        self, *, short: bool = False, include_emoji: bool = False,
+        bot: discord.Client | None = None,
+    ) -> str:
+        text = self.to_string(bot)
+        if not short:
+            text += f" ATK:{self.attack_bonus:+d}% HP:{self.health_bonus:+d}%"
+        if include_emoji:
+            if not bot:
+                raise TypeError(
+                    "You need to provide the bot argument when using with include_emoji=True"
+                )
+            if isinstance(self.countryball, LegacyBall):
+                emoji = bot.get_emoji(self.countryball.emoji_id)
+                if emoji:
+                    text = f"{emoji} {text}"
+        return text
+
+    def draw_card(self) -> BytesIO:
+        # Confirmed against the real image_gen.py: draw_card() only ever
+        # touches attributes that exist identically here (country,
+        # collection_card, cached_regime.background, cached_economy.icon,
+        # attack, health, rarity, credits, capacity_name/description,
+        # special_card, specialcard) — this reuse is verified, not a guess.
+        image, kwargs = draw_card(self)
+        buffer = BytesIO()
+        image.save(buffer, **kwargs)
+        buffer.seek(0)
+        image.close()
+        return buffer
+
+    async def prepare_for_message(
+        self, interaction: discord.Interaction["BallsDexBot"]
+    ) -> Tuple[str, discord.File, discord.ui.View]:
+        # Safety net, mirroring the live BallInstance.prepare_for_message:
+        # fetch the relations explicitly here too, even though callers are
+        # now expected to have already prefetched them — a defensive
+        # belt-and-suspenders against a future call site that forgets to.
+        await self.fetch_related("legacy_ball", "special")
+        await self.legacy_ball.fetch_related("regime", "economy")
+
+        content = (
+            f"**[Season 1] {self.countryball.country} - Info**\n"
+            f"ID: `#{self.original_id:0X}`\n"
+            f"Caught on {format_dt(self.catch_date)} ({format_dt(self.catch_date, style='R')}).\n"
+            f"ATK: {self.attack} ({self.attack_bonus:+d}%)\n"
+            f"HP: {self.health} ({self.health_bonus:+d}%)"
+        )
+
+        with ThreadPoolExecutor() as pool:
+            buffer = await interaction.client.loop.run_in_executor(pool, self.draw_card)
+
+        view = discord.ui.View()
+        return content, discord.File(buffer, "card.webp"), view

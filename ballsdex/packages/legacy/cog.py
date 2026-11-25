@@ -4,13 +4,14 @@ Place at: ballsdex/packages/legacy/cog.py
 """
 
 import logging
-from collections import Counter, defaultdict
+from collections import Counter
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from tortoise.exceptions import DoesNotExist
+from tortoise.expressions import Q
 
 from ballsdex.core.models import LegacyBallInstance, Player
 from ballsdex.core.utils.sorting import SortingChoices
@@ -141,18 +142,13 @@ class Legacy(commands.GroupCog, group_name="legacy"):
                     await query.prefetch_related("legacy_ball__regime", "legacy_ball__economy", "special").limit(MAX_ITEMS)
                 )
 
+                # most-duplicated footballers first, each footballer's copies kept together
                 count_map = Counter(bi.legacy_ball_id for bi in all_balls)
-                grouped_map = defaultdict(list)
-                for bi in all_balls:
-                    grouped_map[bi.legacy_ball_id].append(bi)
-
                 countryballs_list = sorted(
                     all_balls,
-                    key=lambda bi: (-bi.favorite, bi.special.name if bi.special else ""),
+                    key=lambda bi: (-count_map[bi.legacy_ball_id], bi.legacy_ball_id),
                     reverse=reverse,
                 )
-                for legacy_ball_id, _ in count_map.most_common():
-                    countryballs_list.extend(grouped_map[legacy_ball_id])
             else:
                 order_field = sort.value
                 descending = order_field.startswith("-")
@@ -194,3 +190,78 @@ class Legacy(commands.GroupCog, group_name="legacy"):
             + (f" - {info_content}" if info_content else "")
         )
         await paginator.start(content=content)
+
+    @app_commands.command()
+    @app_commands.checks.cooldown(1, 5, key=lambda i: i.user.id)
+    async def info(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        countryball: str,
+        special: SpecialEnabledTransform | None = None,
+    ):
+        """
+        Display info from one of your Season 1 countryballs.
+
+        Parameters
+        ----------
+        countryball: str
+            The Season 1 countryball you want to inspect
+        special: Special
+            Filter the results of autocompletion to a special event. Ignored afterwards.
+        """
+        value = countryball.strip()
+        try:
+            # autocomplete sends the decimal id; a typed "#4F2" (as shown in /legacy list) is hex
+            original_id = int(value[1:], 16) if value.startswith("#") else int(value)
+        except ValueError:
+            await interaction.response.send_message(
+                f"Pick a Season 1 {settings.collectible_name} from the suggestions, "
+                "or type its ID like `#4F2`.",
+                ephemeral=True,
+            )
+            return
+
+        # only the owner can inspect, same as the live /info
+        card = await LegacyBallInstance.get_or_none(
+            original_id=original_id, player__discord_id=interaction.user.id
+        )
+        if card is None:
+            await interaction.response.send_message(
+                f"That Season 1 {settings.collectible_name} wasn't found in your collection.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        content, file, view = await card.prepare_for_message(interaction)
+        await interaction.followup.send(content=content, file=file, view=view)
+        file.close()
+
+    # NOTE: no `-> list[...]` return annotation here on purpose. Inside this class the name
+    # `list` is the /legacy list command, so the annotation would crash at import time.
+    @info.autocomplete("countryball")
+    async def info_autocomplete(self, interaction: discord.Interaction["BallsDexBot"], current: str):
+        query = LegacyBallInstance.filter(player__discord_id=interaction.user.id)
+
+        special = getattr(interaction.namespace, "special", None)
+        if special and str(special).isdigit():
+            query = query.filter(special_id=int(special))
+
+        current = current.strip().lstrip("#")
+        if current:
+            condition = Q(legacy_ball__country__icontains=current)
+            try:
+                condition |= Q(original_id=int(current, 16))
+            except ValueError:
+                pass
+            query = query.filter(condition)
+
+        cards = await (
+            query.order_by("-favorite", "legacy_ball__country", "original_id")
+            .prefetch_related("legacy_ball", "special")
+            .limit(25)
+        )
+        return [
+            app_commands.Choice(name=card.description(bot=interaction.client)[:100], value=str(card.original_id))
+            for card in cards
+        ]

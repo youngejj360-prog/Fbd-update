@@ -172,11 +172,11 @@ class Picks(commands.GroupCog, name="picks"):
         super().__init__()
 
     async def get_random_balls_for_daily(self, player: Player, count: int = 5) -> list[Ball]:
-        """Get random balls for daily picks with rarity range 0.1-30.0"""
+        """Get random balls for daily picks with rarity range 0.3-30.0"""
         owned_ids = set(
             await BallInstance.filter(player=player).values_list("ball__id", flat=True)
         )
-        all_balls = await Ball.filter(rarity__gte=0.05, rarity__lte=30.0, enabled=True).all()
+        all_balls = await Ball.filter(rarity__gte=0.3, rarity__lte=30.0, enabled=True).all()
 
         if not all_balls:
             return []
@@ -229,11 +229,11 @@ class Picks(commands.GroupCog, name="picks"):
         return selected_balls
 
     async def get_random_balls_for_weekly(self, player: Player, count: int = 5) -> list[Ball]:
-        """Get random balls for weekly picks with rarity range 0.03-2.5"""
+        """Get random balls for weekly picks with rarity range 0.1-2.5"""
         owned_ids = set(
             await BallInstance.filter(player=player).values_list("ball__id", flat=True)
         )
-        all_balls = await Ball.filter(rarity__gte=0.01, rarity__lte=2.5, enabled=True).all()
+        all_balls = await Ball.filter(rarity__gte=0.1, rarity__lte=2.5, enabled=True).all()
 
         if not all_balls:
             return []
@@ -288,7 +288,7 @@ class Picks(commands.GroupCog, name="picks"):
         owned_ids = set(
             await BallInstance.filter(player=player).values_list("ball__id", flat=True)
         )
-        all_balls = await Ball.filter(rarity__gte=0.03, rarity__lte=30.0, enabled=True).all()
+        all_balls = await Ball.filter(rarity__gte=0.1, rarity__lte=30.0, enabled=True).all()
 
         if not all_balls:
             return []

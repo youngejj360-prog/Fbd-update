@@ -1136,7 +1136,7 @@ class Claim(commands.GroupCog, name="packs"):
     async def get_random_ball(self, player: Player) -> Ball | None:
         # Endpoints unchanged from the old bucket ladder (lowest bucket weight was 20, highest
         # was 1600) — only the flat, cliff-edged steps in between are now a smooth curve.
-        MIN_RARITY, MAX_RARITY = 0.03, 30.0
+        MIN_RARITY, MAX_RARITY = 0.5, 30.0
         MIN_WEIGHT, MAX_WEIGHT = 20.0, 1600.0
 
         all_balls = await Ball.filter(
@@ -1161,7 +1161,7 @@ class Claim(commands.GroupCog, name="packs"):
     async def getdasigmaballmate(self, player: Player) -> Ball | None:
         # Endpoints unchanged from the old bucket ladder (lowest bucket weight was 20, highest
         # was 900) — weekly's spread stays where it was, just without the flat cliffs.
-        MIN_RARITY, MAX_RARITY = 0.03, 5.0
+        MIN_RARITY, MAX_RARITY = 0.1, 5.0
         MIN_WEIGHT, MAX_WEIGHT = 20.0, 900.0
 
         all_balls = await Ball.filter(

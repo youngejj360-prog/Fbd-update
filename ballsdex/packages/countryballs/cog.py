@@ -70,6 +70,7 @@ class CountryBallsSpawner(commands.Cog):
             return
         ball = await BallSpawnView.get_random(self.bot)
         ball.algo = algo
+        ball.coin_drop = True
         await ball.spawn(cast(discord.TextChannel, channel))
 
     @commands.Cog.listener()

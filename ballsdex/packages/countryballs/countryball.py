@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import discord
 from discord.ui import Button, Modal, TextInput, View, button
+from tortoise.expressions import F
 from tortoise.timezone import get_default_timezone
 from tortoise.timezone import now as tortoise_now
 
@@ -29,6 +30,25 @@ if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
 
 log = logging.getLogger("ballsdex.packages.countryballs")
+
+CATCH_COIN_DROPS: tuple[tuple[int, float], ...] = (
+    (50, 95),
+    (100, 4),
+    (250, 0.7),
+    (500, 0.2),
+    (1000, 0.1),
+)
+
+
+def roll_catch_coins() -> int:
+    """
+    Roll the amount of coins dropped by a naturally spawned countryball, using the
+    (amount, chance in %) pairs of `CATCH_COIN_DROPS`.
+    """
+    return random.choices(
+        [amount for amount, _ in CATCH_COIN_DROPS],
+        weights=[chance for _, chance in CATCH_COIN_DROPS],
+    )[0]
 
 
 class CountryballNamePrompt(Modal, title=f"Catch this {settings.collectible_name}!"):
@@ -136,6 +156,11 @@ class BallSpawnView(View):
         Force a specific attack bonus if set, otherwise random range defined in config.yml.
     hp_bonus: int | None
         Force a specific health bonus if set, otherwise random range defined in config.yml.
+    coin_drop: bool
+        Whether catching this countryball drops coins (see `CATCH_COIN_DROPS`). Only natural
+        spawns turn this on, spawns forced by admins leave it off.
+    coins_earned: int
+        Coins credited to the player who caught this countryball, set by `catch_ball`.
     """
 
     def __init__(self, bot: "BallsDexBot", model: Ball):
@@ -149,6 +174,8 @@ class BallSpawnView(View):
         self.special: Special | None = None
         self.atk_bonus: int | None = None
         self.hp_bonus: int | None = None
+        self.coin_drop = False
+        self.coins_earned = 0
         self.og_id: int
 
     async def interaction_check(self, interaction: discord.Interaction["BallsDexBot"], /) -> bool:
@@ -397,10 +424,14 @@ class BallSpawnView(View):
             spawned_time=self.message.created_at,
         )
 
+        if self.coin_drop:
+            self.coins_earned = await self.grant_catch_coins(player)
+
         # logging and stats
         log.log(
             logging.INFO if user.id in self.bot.catch_log else logging.DEBUG,
-            f"{user} caught {settings.collectible_name} {self.model}, {special=}",
+            f"{user} caught {settings.collectible_name} {self.model}, {special=}, "
+            f"coins={self.coins_earned}",
         )
         if isinstance(user, discord.Member) and user.guild.member_count:
             caught_balls.labels(
@@ -412,6 +443,24 @@ class BallSpawnView(View):
             ).inc()
 
         return ball, is_new
+
+    async def grant_catch_coins(self, player: Player) -> int:
+        """
+        Roll the coin drop of this countryball and credit it to the player.
+
+        Returns
+        -------
+        int
+            The amount credited, or 0 if it could not be saved. This never raises, so a coin
+            failure cannot undo a catch.
+        """
+        amount = roll_catch_coins()
+        try:
+            await Player.filter(pk=player.pk).update(pack_balance=F("pack_balance") + amount)
+        except Exception:
+            log.exception(f"Failed to grant {amount} coins to player {player.pk}")
+            return 0
+        return amount
 
     def get_catch_message(self, ball: BallInstance, new_ball: bool, mention: str) -> str:
         """
@@ -426,6 +475,8 @@ class BallSpawnView(View):
             (as returned by `catch_ball`)
         """
         text = ""
+        if self.coins_earned:
+            text += f"🪙 **Coins:** `+{self.coins_earned:,}`\n"
         if ball.specialcard and ball.specialcard.catch_phrase:
             text += f"*{ball.specialcard.catch_phrase}*\n"
         if new_ball:

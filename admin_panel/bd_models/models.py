@@ -624,6 +624,22 @@ class PackType(models.Model):
             "ball in its pool). Higher relative to rarity_weight_min = rarer balls pulled less."
         ),
     )
+    regime = models.ForeignKey(
+        "Regime",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+        help_text="If set, this pack only draws footballers from this regime",
+    )
+    purchase_limit = models.IntegerField(
+        default=0,
+        help_text="Max packs of this type that can ever be bought across all users "
+        "(0 = unlimited)",
+    )
+    total_purchased = models.IntegerField(
+        default=0, help_text="Total packs of this type purchased so far"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -13,7 +13,7 @@ from tortoise.expressions import RawSQL
 from tortoise.functions import Count
 from collections import Counter, defaultdict
 from tortoise.expressions import F
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import random
 from discord import Embed, Color
 from pathlib import Path
@@ -42,6 +42,7 @@ from ballsdex.core.utils.transformers import (
 from ballsdex.core.image_generator.image_gen import draw_card
 from ballsdex.core.utils.utils import can_mention, inventory_privacy, is_staff
 from ballsdex.packages.balls.countryballs_paginator import CountryballsViewer
+from ballsdex.packages.countryballs.countryball import BallSpawnView
 from ballsdex.settings import settings
 
 if TYPE_CHECKING:
@@ -134,6 +135,7 @@ class Balls(commands.GroupCog, group_name=settings.players_group_cog_name):
     def __init__(self, bot: "BallsDexBot"):
         self.bot = bot
         self.frame_memory = {}
+        self.drop_cooldowns: dict[int, datetime] = {}
 
     @app_commands.command()
     async def list(
@@ -977,6 +979,104 @@ class Balls(commands.GroupCog, group_name=settings.players_group_cog_name):
                 allowed_mentions=await can_mention([new_player, old_player]),
             )
         await countryball.unlock()
+
+    @app_commands.command(extras={"trade": TradeCommandType.PICK})
+    @app_commands.guild_only()
+    async def drop(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        countryball: BallInstanceTransform,
+        special: SpecialEnabledTransform | None = None,
+    ):
+        """
+        Drop a footballer from your list into this channel for anyone to catch.
+
+        Parameters
+        ----------
+        countryball: BallInstance
+            The footballer you're dropping. First person to catch it keeps it.
+        special: Special
+            Filter the results of autocompletion to a special event. Ignored afterwards.
+        """
+        now = datetime.now(timezone.utc)
+        ready_at = self.drop_cooldowns.get(interaction.user.id)
+        if ready_at and ready_at > now:
+            remaining = max(1, int((ready_at - now).total_seconds() // 60))
+            await interaction.response.send_message(
+                f"⏰ You can drop another {settings.collectible_name} in "
+                f"**{remaining}** minute(s).",
+                ephemeral=True,
+            )
+            return
+        if not countryball:
+            return
+        if await countryball.is_locked():
+            await interaction.response.send_message(
+                f"This {settings.collectible_name} is currently locked for a trade. "
+                "Please try again later.",
+                ephemeral=True,
+            )
+            return
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "You can only drop in a regular text channel.", ephemeral=True
+            )
+            return
+        if countryball.favorite:
+            view = ConfirmChoiceView(
+                interaction,
+                accept_message=f"{settings.collectible_name.title()} dropped.",
+                cancel_message="This request has been cancelled.",
+            )
+            await interaction.response.send_message(
+                f"This {settings.collectible_name} is a favorite, "
+                "are you sure you want to drop it? Whoever catches it keeps it.",
+                view=view,
+                ephemeral=True,
+            )
+            await view.wait()
+            if not view.value:
+                return
+            interaction = view.interaction_response
+        else:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            spawn_view = await BallSpawnView.from_existing(self.bot, countryball)
+        except RuntimeError:
+            await interaction.followup.send(
+                f"This {settings.collectible_name} is currently locked for a trade. "
+                "Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            spawned = await spawn_view.spawn(channel)
+        except Exception:
+            log.exception("Failed to drop %s (id=%s) in %s", countryball.pk,
+                          interaction.user.id, channel)
+            spawned = False
+        if not spawned:
+            await countryball.unlock()
+            await interaction.followup.send(
+                "Failed to drop the "
+                f"{settings.collectible_name} in this channel (check my permissions). "
+                "Nothing was lost.",
+                ephemeral=True,
+            )
+            return
+
+        # cooldown rolls randomly between 5 and 10 minutes on every drop
+        self.drop_cooldowns[interaction.user.id] = (
+            now + timedelta(seconds=random.uniform(5 * 60, 10 * 60))
+        )
+        cb_txt = countryball.description(short=True, include_emoji=True, bot=self.bot)
+        await interaction.followup.send(
+            f"You dropped {cb_txt}! The first person to catch it keeps it.",
+            ephemeral=True,
+        )
 
     @app_commands.command()
     async def count(

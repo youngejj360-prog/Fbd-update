@@ -10,12 +10,15 @@ class PackTypeAdmin(admin.ModelAdmin):
         "cost",
         "card_count",
         "daily_limit",
+        "purchase_limit",
+        "total_purchased",
+        "regime",
         "is_permanent",
         "active",
         "expires_at",
         "special_event",
     )
-    list_filter = ("rarity", "is_permanent", "active")
+    list_filter = ("rarity", "is_permanent", "active", "regime")
     search_fields = ("name", "description")
 
 @admin.register(UserPack)

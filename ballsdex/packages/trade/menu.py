@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Set, cast
 import discord
 from discord.ui import Button, View, button
 from discord.utils import format_dt, utcnow
+from tortoise.transactions import in_transaction
 
 from ballsdex.core.models import BallInstance, Player, Trade, TradeCooldownPolicy, TradeObject
 from ballsdex.core.utils import menus
@@ -104,6 +105,7 @@ class TradeView(View):
             await countryball.unlock()
 
         trader.proposal.clear()
+        trader.coins = 0
         await interaction.followup.send("Proposal cleared.", ephemeral=True)
 
     @button(
@@ -346,38 +348,62 @@ class TradeMenu:
         await self.cancel()
 
     async def perform_trade(self):
-        valid_transferable_countryballs: list[BallInstance] = []
+        # Everything happens in one transaction so a failure (insufficient coins, a ball
+        # changing hands mid-trade) rolls the whole trade back instead of leaving a
+        # half-completed state.
+        async with in_transaction():
+            valid_transferable_countryballs: list[BallInstance] = []
 
-        trade = await Trade.create(player1=self.trader1.player, player2=self.trader2.player)
-
-        for countryball in self.trader1.proposal:
-            await countryball.refresh_from_db()
-            if countryball.player.discord_id != self.trader1.player.discord_id:
-                # This is a invalid mutation, the player is not the owner of the countryball
-                raise InvalidTradeOperation()
-            countryball.player = self.trader2.player
-            countryball.trade_player = self.trader1.player
-            countryball.favorite = False
-            valid_transferable_countryballs.append(countryball)
-            await TradeObject.create(
-                trade=trade, ballinstance=countryball, player=self.trader1.player
+            trade = await Trade.create(
+                player1=self.trader1.player, player2=self.trader2.player
             )
 
-        for countryball in self.trader2.proposal:
-            if countryball.player.discord_id != self.trader2.player.discord_id:
-                # This is a invalid mutation, the player is not the owner of the countryball
-                raise InvalidTradeOperation()
-            countryball.player = self.trader1.player
-            countryball.trade_player = self.trader2.player
-            countryball.favorite = False
-            valid_transferable_countryballs.append(countryball)
-            await TradeObject.create(
-                trade=trade, ballinstance=countryball, player=self.trader2.player
-            )
+            for countryball in self.trader1.proposal:
+                await countryball.refresh_from_db()
+                if countryball.player.discord_id != self.trader1.player.discord_id:
+                    # This is a invalid mutation, the player is not the owner of the countryball
+                    raise InvalidTradeOperation()
+                countryball.player = self.trader2.player
+                countryball.trade_player = self.trader1.player
+                countryball.favorite = False
+                valid_transferable_countryballs.append(countryball)
+                await TradeObject.create(
+                    trade=trade, ballinstance=countryball, player=self.trader1.player
+                )
 
-        for countryball in valid_transferable_countryballs:
-            await countryball.unlock()
-            await countryball.save()
+            for countryball in self.trader2.proposal:
+                if countryball.player.discord_id != self.trader2.player.discord_id:
+                    # This is a invalid mutation, the player is not the owner of the countryball
+                    raise InvalidTradeOperation()
+                countryball.player = self.trader1.player
+                countryball.trade_player = self.trader2.player
+                countryball.favorite = False
+                valid_transferable_countryballs.append(countryball)
+                await TradeObject.create(
+                    trade=trade, ballinstance=countryball, player=self.trader2.player
+                )
+
+            for countryball in valid_transferable_countryballs:
+                await countryball.unlock()
+                await countryball.save()
+
+            # Settle staked coins. Both player rows are locked so the balance checks can't
+            # be raced by a concurrent purchase.
+            if self.trader1.coins or self.trader2.coins:
+                p1 = await Player.select_for_update().get(pk=self.trader1.player.pk)
+                p2 = await Player.select_for_update().get(pk=self.trader2.player.pk)
+                if (
+                    p1.pack_balance < self.trader1.coins
+                    or p2.pack_balance < self.trader2.coins
+                ):
+                    raise InvalidTradeOperation(
+                        ":warning: A participant could not cover their staked coins, "
+                        "the trade was cancelled."
+                    )
+                p1.pack_balance += self.trader2.coins - self.trader1.coins
+                p2.pack_balance += self.trader1.coins - self.trader2.coins
+                await p1.save(update_fields=["pack_balance"])
+                await p2.save(update_fields=["pack_balance"])
 
     async def confirm(self, trader: TradingUser) -> bool:
         """
@@ -401,9 +427,9 @@ class TradeMenu:
 
             try:
                 await self.perform_trade()
-            except InvalidTradeOperation:
+            except InvalidTradeOperation as e:
                 log.warning(f"Illegal trade operation between {self.trader1=} and {self.trader2=}")
-                self.embed.description = (
+                self.embed.description = str(e) or (
                     f":warning: An attempt to modify the {settings.plural_collectible_name} "
                     "during the trade was detected and the trade was cancelled."
                 )

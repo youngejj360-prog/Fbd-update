@@ -41,6 +41,7 @@ from ballsdex.core.models import (
     PackType,
     UserPack,
     UserPackDailyUsage,
+    regimes,
 )
 from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.settings import settings
@@ -630,9 +631,20 @@ class Claim(commands.GroupCog, name="packs"):
 
             remaining = max(0, p.daily_limit - bought)
             event_tag = f" 🎉 **Event:** {p.special_event.name}" if p.special_event else ""
+            regime_tag = (
+                f" 🌍 **Regime:** {regimes[p.regime_id].name}"
+                if p.regime_id and p.regime_id in regimes
+                else ""
+            )
             expiry_tag = (
                 f"\n• **Available until:** {discord.utils.format_dt(p.expires_at, 'R')}"
                 if p.expires_at
+                else ""
+            )
+            stock_tag = (
+                f"\n• **Stock:** `{max(0, p.purchase_limit - p.total_purchased):,}` left "
+                f"(limit `{p.purchase_limit:,}`)"
+                if p.purchase_limit
                 else ""
             )
             pack_emoji = format_pack_emoji(self.bot, p)
@@ -644,7 +656,7 @@ class Claim(commands.GroupCog, name="packs"):
                     f"• **Cost:** `{p.cost:,}` currency\n"
                     f"• **Cards:** `{p.card_count}` per pack\n"
                     f"• **Daily Allowance:** `{remaining}/{p.daily_limit}` remaining today\n"
-                    f"• *{description}*{event_tag}{expiry_tag}",
+                    f"• *{description}*{regime_tag}{event_tag}{stock_tag}{expiry_tag}",
                     1024,
                 ),
                 inline=False,
@@ -699,6 +711,25 @@ class Claim(commands.GroupCog, name="packs"):
             await interaction.response.send_message(
                 f"❌ Daily limit reached for **{pack_name.name}**! "
                 f"You can only buy `{remaining}` more today (Daily Limit: `{pack_name.daily_limit}`).",
+                ephemeral=True,
+            )
+            return
+
+        # Total stock check: a pack with a purchase limit sells out across all users,
+        # not just per-player-per-day.
+        if (
+            pack_name.purchase_limit
+            and pack_name.total_purchased + quantity > pack_name.purchase_limit
+        ):
+            stock_left = max(0, pack_name.purchase_limit - pack_name.total_purchased)
+            logger.info(
+                "[PACK BUY] %s (%s) blocked by stock limit: pack=%s wanted=%s left=%s limit=%s",
+                interaction.user, interaction.user.id, pack_name.name, quantity,
+                stock_left, pack_name.purchase_limit,
+            )
+            await interaction.response.send_message(
+                f"❌ **{pack_name.name}** is sold out! Only `{stock_left}` left in total "
+                f"(Purchase Limit: `{pack_name.purchase_limit}`).",
                 ephemeral=True,
             )
             return
@@ -779,6 +810,7 @@ class Claim(commands.GroupCog, name="packs"):
                 # Locking the player row serializes every purchase by this user, so the daily
                 # limit and balance checks below can't be raced by parallel confirmations.
                 p_lock = await Player.select_for_update().get(discord_id=interaction.user.id)
+                pack_lock = await PackType.select_for_update().get(pk=pack_name.pk)
 
                 dusage, _ = await UserPackDailyUsage.get_or_create(
                     player=p_lock,
@@ -796,6 +828,16 @@ class Claim(commands.GroupCog, name="packs"):
                         f"You can only buy `{remaining}` more today "
                         f"(Daily Limit: `{fresh_pack.daily_limit}`)."
                     )
+                elif (
+                    pack_lock.purchase_limit
+                    and pack_lock.total_purchased + quantity > pack_lock.purchase_limit
+                ):
+                    stock_left = max(0, pack_lock.purchase_limit - pack_lock.total_purchased)
+                    error = (
+                        f"❌ **{fresh_pack.name}** is sold out! "
+                        f"Only `{stock_left}` left in total "
+                        f"(Purchase Limit: `{pack_lock.purchase_limit}`)."
+                    )
                 elif p_lock.pack_balance < total_cost:
                     error = "❌ Insufficient currency balance."
                 else:
@@ -809,6 +851,9 @@ class Claim(commands.GroupCog, name="packs"):
                     )
                     upack.quantity = F("quantity") + quantity
                     await upack.save(update_fields=["quantity"])
+
+                    pack_lock.total_purchased = F("total_purchased") + quantity
+                    await pack_lock.save(update_fields=["total_purchased"])
 
                     dusage.bought_count += quantity
                     await dusage.save(update_fields=["bought_count", "last_reset_date"])
@@ -951,8 +996,11 @@ class Claim(commands.GroupCog, name="packs"):
 
         # Everything read-only is fetched BEFORE the transaction so it stays short, and so a
         # problem here (e.g. no balls to pull) returns without consuming the user's packs.
-        all_balls = await Ball.filter(
-            enabled=True,
+        ball_query = Ball.filter(enabled=True, hidden_from_packs=False)
+        if pack_name.regime_id:
+            ball_query = ball_query.filter(regime_id=pack_name.regime_id)
+
+        all_balls = await ball_query.filter(
             rarity__gte=pack_name.min_rarity,
             rarity__lte=pack_name.max_rarity,
         ).all()
@@ -960,10 +1008,10 @@ class Claim(commands.GroupCog, name="packs"):
         if not all_balls:
             logger.warning(
                 "[PACK OPEN] No enabled balls in rarity range %s-%s for pack %s (id=%s); "
-                "falling back to all enabled balls",
+                "falling back to all enabled balls in this pool",
                 pack_name.min_rarity, pack_name.max_rarity, pack_name.name, pack_name.pk,
             )
-            all_balls = await Ball.filter(enabled=True).all()
+            all_balls = await ball_query.all()
 
         if not all_balls:
             logger.error(

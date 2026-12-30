@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, List, Set, cast
 import discord
 from discord.ui import Button, View, button
 from discord.utils import format_dt, utcnow
+from tortoise.transactions import in_transaction
 
 from ballsdex.core.models import BallInstance, Player, TradeCooldownPolicy
 from ballsdex.core.utils import menus
@@ -27,6 +28,10 @@ log = logging.getLogger("ballsdex.packages.bet.menu")
 
 
 class InvalidBetOperation(Exception):
+    pass
+
+
+class InsufficientFunds(Exception):
     pass
 
 
@@ -56,6 +61,10 @@ class BetView(View):
             return
         await interaction.response.defer(thinking=True, ephemeral=True)
         await self.bet.lock(bettor)
+        if self.bet.current_view.is_finished():
+            # the bet auto-cancelled (both sides locked an empty proposal)
+            await interaction.followup.send("The bet has been cancelled.", ephemeral=True)
+            return
         if self.bet.bettor1.locked and self.bet.bettor2.locked:
             await interaction.followup.send(
                 "Your proposal has been locked. Now confirm again to end the bet.",
@@ -330,6 +339,10 @@ class BetMenu:
         bettor.locked = True
 
         if self.bettor1.locked and self.bettor2.locked:
+            if not self.bettor1.has_items() and not self.bettor2.has_items():
+                # a bet with nothing at stake on either side is meaningless
+                await self.cancel("Both players locked empty proposals.")
+                return
             self.current_view.stop()
             self.current_view = ConfirmView(self)
             self.cooldown_start_time = datetime.now(timezone.utc)
@@ -358,14 +371,38 @@ class BetMenu:
             loser = self.bettor2 if winner == self.bettor1 else self.bettor1
             
             winner.won = True
+            loser_coins = loser.coins  # kept for the result message after proposals clear
 
             try:
+                # The loser pays their staked coins to the winner. The winner's own stake
+                # never left their wallet, so nothing needs refunding. Both rows are
+                # locked so a concurrent /coins purchase can't slip the balance check past.
+                if loser_coins:
+                    async with in_transaction():
+                        loser_lock = await Player.select_for_update().get(pk=loser.player.pk)
+                        winner_lock = await Player.select_for_update().get(pk=winner.player.pk)
+                        if loser_lock.pack_balance < loser_coins:
+                            raise InsufficientFunds
+                        loser_lock.pack_balance -= loser_coins
+                        winner_lock.pack_balance += loser_coins
+                        await loser_lock.save(update_fields=["pack_balance"])
+                        await winner_lock.save(update_fields=["pack_balance"])
+
                 # Transfer all balls to winner
                 all_balls = self.bettor1.proposal + self.bettor2.proposal
                 for ball in all_balls:
                     ball.player = winner.player
                     await ball.save()
                     await ball.unlock()
+
+                # Snapshot what the winner received before the proposals are cleared,
+                # so the result message can list the actual prize.
+                prize_lines = [
+                    ball.description(short=True, include_emoji=True, bot=self.bot)
+                    for ball in all_balls[:15]
+                ]
+                if len(all_balls) > 15:
+                    prize_lines.append(f"…and {len(all_balls) - 15} more")
 
                 # Clear proposals
                 self.bettor1.clear_proposal()
@@ -377,9 +414,16 @@ class BetMenu:
                     f"**FootballDex Bet concluded!**\n\n"
                     f"🏆 **{winner.user.name}** won the bet!\n"
                     f"💔 **{loser.user.name}** lost the bet.\n\n"
-                    f"**Winner takes all {len(all_balls)} players**"
+                    f"**Winner takes all {len(all_balls)} players"
+                    f"{f' and {loser_coins:,} coins' if loser_coins else ''}**"
                 )
                 self.embed.color = discord.Colour.green()
+                if prize_lines:
+                    self.embed.add_field(
+                        name="🎁 Prize",
+                        value="\n".join(prize_lines)[:1024],
+                        inline=False,
+                    )
 
                 # Log to channel
                 log_channel = self.bot.get_channel(1341228457417248940)
@@ -400,8 +444,11 @@ class BetMenu:
                         inline=True
                     )
                     log_embed.add_field(
-                        name="Items Won", 
-                        value=f"{len(all_balls)} players", 
+                        name="Items Won",
+                        value=(
+                            f"{len(all_balls)} players"
+                            + (f" + {loser_coins:,} coins" if loser_coins else "")
+                        ),
                         inline=True
                     )
                     await log_channel.send(embed=log_embed)
@@ -418,6 +465,27 @@ class BetMenu:
                     del self.cog.bets[self.channel.id]
                 
                 return True
+
+            except InsufficientFunds:
+                log.warning(
+                    f"Bet in channel {self.channel.id} cancelled: {loser.user.name} "
+                    f"could not cover their staked {loser_coins:,} coins"
+                )
+                for ball in self.bettor1.proposal + self.bettor2.proposal:
+                    await ball.unlock()
+                self.current_view.stop()
+                for item in self.current_view.children:
+                    item.disabled = True  # type: ignore
+                fill_bet_embed_fields(self.embed, self.bot, self.bettor1, self.bettor2)
+                self.embed.description = (
+                    f"**{loser.user.name}** could not cover their staked "
+                    f"**{loser_coins:,}** coins — the bet was cancelled."
+                )
+                self.embed.colour = discord.Colour.red()
+                await self.message.edit(embed=self.embed, view=self.current_view)
+                if self.channel.id in self.cog.bets:
+                    del self.cog.bets[self.channel.id]
+                return False
 
             except Exception as e:
                 log.exception(f"Error executing FootballDex Bet: {e}")

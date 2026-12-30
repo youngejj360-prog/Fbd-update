@@ -41,6 +41,7 @@ from ballsdex.core.models import (
     PackType,
     UserPack,
     UserPackDailyUsage,
+    regimes,
 )
 from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.settings import settings
@@ -630,9 +631,20 @@ class Claim(commands.GroupCog, name="packs"):
 
             remaining = max(0, p.daily_limit - bought)
             event_tag = f" 🎉 **Event:** {p.special_event.name}" if p.special_event else ""
+            regime_tag = (
+                f" 🌍 **Regime:** {regimes[p.regime_id].name}"
+                if p.regime_id and p.regime_id in regimes
+                else ""
+            )
             expiry_tag = (
                 f"\n• **Available until:** {discord.utils.format_dt(p.expires_at, 'R')}"
                 if p.expires_at
+                else ""
+            )
+            stock_tag = (
+                f"\n• **Stock:** `{max(0, p.purchase_limit - p.total_purchased):,}` left "
+                f"(limit `{p.purchase_limit:,}`)"
+                if p.purchase_limit_enabled and p.purchase_limit
                 else ""
             )
             pack_emoji = format_pack_emoji(self.bot, p)
@@ -644,7 +656,7 @@ class Claim(commands.GroupCog, name="packs"):
                     f"• **Cost:** `{p.cost:,}` currency\n"
                     f"• **Cards:** `{p.card_count}` per pack\n"
                     f"• **Daily Allowance:** `{remaining}/{p.daily_limit}` remaining today\n"
-                    f"• *{description}*{event_tag}{expiry_tag}",
+                    f"• *{description}*{regime_tag}{event_tag}{stock_tag}{expiry_tag}",
                     1024,
                 ),
                 inline=False,
@@ -702,6 +714,47 @@ class Claim(commands.GroupCog, name="packs"):
                 ephemeral=True,
             )
             return
+
+        # Total stock check: a pack with a purchase limit sells out across all users,
+        # not just per-player-per-day.
+        if (
+            pack_name.purchase_limit_enabled
+            and pack_name.purchase_limit
+            and pack_name.total_purchased + quantity > pack_name.purchase_limit
+        ):
+            stock_left = max(0, pack_name.purchase_limit - pack_name.total_purchased)
+            logger.info(
+                "[PACK BUY] %s (%s) blocked by stock limit: pack=%s wanted=%s left=%s limit=%s",
+                interaction.user, interaction.user.id, pack_name.name, quantity,
+                stock_left, pack_name.purchase_limit,
+            )
+            await interaction.response.send_message(
+                f"❌ **{pack_name.name}** is sold out! Only `{stock_left}` left in total "
+                f"(Purchase Limit: `{pack_name.purchase_limit}`).",
+                ephemeral=True,
+            )
+            return
+
+        # Per-user permanent limit: each player can only ever buy per_user_limit of this
+        # pack (opening or spending them doesn't reset the count).
+        if pack_name.per_user_limit_enabled and pack_name.per_user_limit:
+            user_upack = await UserPack.get_or_none(player=player, pack_type=pack_name)
+            lifetime = user_upack.lifetime_purchased if user_upack else 0
+            if lifetime + quantity > pack_name.per_user_limit:
+                left = max(0, pack_name.per_user_limit - lifetime)
+                logger.info(
+                    "[PACK BUY] %s (%s) blocked by per-user limit: pack=%s wanted=%s "
+                    "left=%s limit=%s",
+                    interaction.user, interaction.user.id, pack_name.name, quantity,
+                    left, pack_name.per_user_limit,
+                )
+                await interaction.response.send_message(
+                    f"❌ You've reached your limit for **{pack_name.name}**! "
+                    f"Only `{left}` more allowed per player "
+                    f"(Per-User Limit: `{pack_name.per_user_limit}`).",
+                    ephemeral=True,
+                )
+                return
 
         total_cost = pack_name.cost * quantity
         if player.pack_balance < total_cost:
@@ -779,6 +832,7 @@ class Claim(commands.GroupCog, name="packs"):
                 # Locking the player row serializes every purchase by this user, so the daily
                 # limit and balance checks below can't be raced by parallel confirmations.
                 p_lock = await Player.select_for_update().get(discord_id=interaction.user.id)
+                pack_lock = await PackType.select_for_update().get(pk=pack_name.pk)
 
                 dusage, _ = await UserPackDailyUsage.get_or_create(
                     player=p_lock,
@@ -796,22 +850,56 @@ class Claim(commands.GroupCog, name="packs"):
                         f"You can only buy `{remaining}` more today "
                         f"(Daily Limit: `{fresh_pack.daily_limit}`)."
                     )
+                elif (
+                    pack_lock.purchase_limit_enabled
+                    and pack_lock.purchase_limit
+                    and pack_lock.total_purchased + quantity > pack_lock.purchase_limit
+                ):
+                    stock_left = max(0, pack_lock.purchase_limit - pack_lock.total_purchased)
+                    error = (
+                        f"❌ **{fresh_pack.name}** is sold out! "
+                        f"Only `{stock_left}` left in total "
+                        f"(Purchase Limit: `{pack_lock.purchase_limit}`)."
+                    )
                 elif p_lock.pack_balance < total_cost:
                     error = "❌ Insufficient currency balance."
                 else:
-                    old_balance = p_lock.pack_balance
-                    p_lock.pack_balance -= total_cost
-                    new_balance = p_lock.pack_balance
-                    await p_lock.save(update_fields=["pack_balance"])
-
+                    # Lock the user's pack row so the per-user lifetime counter can't be
+                    # raced by parallel purchases of the same pack.
                     upack, _ = await UserPack.get_or_create(
                         player=p_lock, pack_type=pack_name, defaults={"quantity": 0}
                     )
-                    upack.quantity = F("quantity") + quantity
-                    await upack.save(update_fields=["quantity"])
+                    upack_lock = await UserPack.select_for_update().get(pk=upack.pk)
 
-                    dusage.bought_count += quantity
-                    await dusage.save(update_fields=["bought_count", "last_reset_date"])
+                    if (
+                        pack_lock.per_user_limit_enabled
+                        and pack_lock.per_user_limit
+                        and upack_lock.lifetime_purchased + quantity
+                        > pack_lock.per_user_limit
+                    ):
+                        left = max(0, pack_lock.per_user_limit - upack_lock.lifetime_purchased)
+                        error = (
+                            f"❌ You've reached your limit for **{fresh_pack.name}**! "
+                            f"Only `{left}` more allowed per player "
+                            f"(Per-User Limit: `{pack_lock.per_user_limit}`)."
+                        )
+                    else:
+                        old_balance = p_lock.pack_balance
+                        p_lock.pack_balance -= total_cost
+                        new_balance = p_lock.pack_balance
+                        await p_lock.save(update_fields=["pack_balance"])
+
+                        upack_lock.quantity = F("quantity") + quantity
+                        upack_lock.lifetime_purchased = F("lifetime_purchased") + quantity
+                        await upack_lock.save(
+                            update_fields=["quantity", "lifetime_purchased"]
+                        )
+
+                        pack_lock.total_purchased = F("total_purchased") + quantity
+                        await pack_lock.save(update_fields=["total_purchased"])
+
+                        dusage.bought_count += quantity
+                        await dusage.save(update_fields=["bought_count", "last_reset_date"])
         except Exception:
             logger.exception(
                 "[PACK BUY] Transaction failed for %s (%s): %sx %s (id=%s) cost=%s",
@@ -858,7 +946,7 @@ class Claim(commands.GroupCog, name="packs"):
             ),
             color=Color.green(),
         )
-        await interaction.followup.send(embed=success_embed)
+        await interaction.followup.send(embed=success_embed, ephemeral=True)
 
     @app_commands.command(name="list", description="View your inventory of untradable packs")
     async def list_packs(self, interaction: discord.Interaction["BallsDexBot"]):
@@ -951,8 +1039,11 @@ class Claim(commands.GroupCog, name="packs"):
 
         # Everything read-only is fetched BEFORE the transaction so it stays short, and so a
         # problem here (e.g. no balls to pull) returns without consuming the user's packs.
-        all_balls = await Ball.filter(
-            enabled=True,
+        ball_query = Ball.filter(enabled=True, hidden_from_packs=False)
+        if pack_name.regime_id:
+            ball_query = ball_query.filter(regime_id=pack_name.regime_id)
+
+        all_balls = await ball_query.filter(
             rarity__gte=pack_name.min_rarity,
             rarity__lte=pack_name.max_rarity,
         ).all()
@@ -960,10 +1051,10 @@ class Claim(commands.GroupCog, name="packs"):
         if not all_balls:
             logger.warning(
                 "[PACK OPEN] No enabled balls in rarity range %s-%s for pack %s (id=%s); "
-                "falling back to all enabled balls",
+                "falling back to all enabled balls in this pool",
                 pack_name.min_rarity, pack_name.max_rarity, pack_name.name, pack_name.pk,
             )
-            all_balls = await Ball.filter(enabled=True).all()
+            all_balls = await ball_query.all()
 
         if not all_balls:
             logger.error(

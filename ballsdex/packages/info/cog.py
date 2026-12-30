@@ -1,7 +1,7 @@
 import logging
 import random
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import discord
@@ -9,15 +9,25 @@ from discord import app_commands
 from discord.app_commands.translator import (
     TranslationContext,
     TranslationContextLocation,
+    Translator,
     locale_str,
 )
 from discord.ext import commands
 
 from ballsdex import __version__ as ballsdex_version
-from ballsdex.core.models import Ball
+from ballsdex.core.models import Ball, Player
 from ballsdex.core.models import balls as countryballs
 from ballsdex.core.utils.formatting import pagify
 from ballsdex.core.utils.tortoise import row_count_estimate
+from ballsdex.packages.boxes.cog import DAILY_COOLDOWN as PACKS_DAILY_COOLDOWN
+from ballsdex.packages.boxes.cog import DAILY_MAX_USES as PACKS_DAILY_MAX_USES
+from ballsdex.packages.boxes.cog import WEEKLY_COOLDOWN as PACKS_WEEKLY_COOLDOWN
+from ballsdex.packages.picks.cog import (
+    DAILY_COOLDOWN as PICKS_DAILY_COOLDOWN,
+    WEEKLY_COOLDOWN as PICKS_WEEKLY_COOLDOWN,
+    daily_usage_tracking,
+    weekly_pick_last_used,
+)
 from ballsdex.settings import settings
 
 from .license import LicenseInfo
@@ -26,6 +36,9 @@ if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
 
 log = logging.getLogger("ballsdex.packages.info")
+
+# CommandTree has no .translator attribute in discord.py 2.6; keep our own instance.
+_translator = Translator()
 
 
 def mention_app_command(app_command: app_commands.Command | app_commands.Group) -> str:
@@ -152,28 +165,161 @@ class Info(commands.Cog):
         Show the list of commands from the bot.
         """
         assert self.bot.user
-        embed = discord.Embed(
-            title=f"{settings.bot_name} Discord bot - help menu", color=discord.Colour.blurple()
-        )
-        embed.set_thumbnail(url=self.bot.user.display_avatar.url)
 
+        # Collect (field name, page) pairs first, then pack them into embeds that respect
+        # Discord's limits (25 fields / ~6000 chars per embed, 10 embeds per message) -
+        # with this many commands a single embed would overflow.
+        fields: list[tuple[str, str]] = []
         for cog in self.bot.cogs.values():
             if cog.qualified_name == "Admin":
                 continue
             content = ""
             for app_command in cog.walk_app_commands():
-                translated = await self.bot.tree.translator.translate(  # type: ignore
-                    locale_str(app_command.description),
-                    interaction.locale,
-                    TranslationContext(TranslationContextLocation.other, None),
-                )
+                translated = (
+                    await _translator.translate(
+                        locale_str(app_command.description),
+                        interaction.locale,
+                        TranslationContext(TranslationContextLocation.other, None),
+                    )
+                ) or str(app_command.description)
                 content += f"{mention_app_command(app_command)}: {translated}\n"
             if not content:
                 continue
             pages = pagify(content, page_length=1024)
             for i, page in enumerate(pages):
-                embed.add_field(
-                    name=cog.qualified_name if i == 0 else "\u200b", value=page, inline=False
-                )
+                fields.append((cog.qualified_name if i == 0 else "​", page))
 
-        await interaction.response.send_message(embed=embed)
+        embeds: list[discord.Embed] = []
+        current = discord.Embed(
+            title=f"{settings.bot_name} Discord bot - help menu",
+            color=discord.Colour.blurple(),
+        )
+        current.set_thumbnail(url=self.bot.user.display_avatar.url)
+        def embed_text_size(e: discord.Embed) -> int:
+            # Mirrors what Discord counts toward the ~6000 char embed limit.
+            total = len(e.title or "") + len(e.description or "")
+            if e.footer:
+                total += len(e.footer.text or "")
+            if e.author:
+                total += len(e.author.name or "")
+            for f in e.fields:
+                total += len(f.name) + len(f.value)
+            return total
+
+        for name, page in fields:
+            # Check the size the embed WOULD have with this field included.
+            if len(current.fields) >= 24 or (
+                embed_text_size(current) + len(name) + len(page) > 4000
+            ):
+                embeds.append(current)
+                current = discord.Embed(color=discord.Colour.blurple())
+            current.add_field(name=name, value=page, inline=False)
+        embeds.append(current)
+
+        log.info(
+            "[HELP] built %s embeds, sizes=%s, total fields=%s",
+            len(embeds), [embed_text_size(e) for e in embeds], len(fields),
+        )
+
+        # Discord caps the TOTAL embed text of a single message at ~6000 chars
+        # (summed across all embeds), so pack embeds into message batches.
+        batches: list[list[discord.Embed]] = []
+        batch: list[discord.Embed] = []
+        batch_size = 0
+        for e in embeds:
+            size = embed_text_size(e)
+            if batch and (len(batch) >= 10 or batch_size + size > 5900):
+                batches.append(batch)
+                batch, batch_size = [], 0
+            batch.append(e)
+            batch_size += size
+        if batch:
+            batches.append(batch)
+
+        log.info(
+            "[HELP] built %s embeds in %s messages, sizes=%s, total fields=%s",
+            len(embeds), len(batches),
+            [[embed_text_size(e) for e in b] for b in batches], len(fields),
+        )
+
+        for b in batches:
+            for e in b[:-1]:
+                e.set_footer(text="FootballDex help")
+        batches[-1][-1].set_footer(text="FootballDex help")
+
+        await interaction.response.send_message(embeds=batches[0])
+        for extra in batches[1:]:
+            await interaction.followup.send(embeds=extra)
+
+    @app_commands.command(name="cooldown", description="Show all of your active cooldowns")
+    @app_commands.checks.cooldown(1, 120, key=lambda i: i.user.id)
+    async def cooldowns(self, interaction: discord.Interaction["BallsDexBot"]):
+        now = datetime.now(timezone.utc)
+        uid = interaction.user.id
+        lines = []
+
+        # Daily pick: 1 use per 24h window tracked in picks cog memory.
+        daily_data = daily_usage_tracking.get(str(uid))
+        if not daily_data or now - daily_data["first_use"] >= PICKS_DAILY_COOLDOWN:
+            lines.append("• **Daily pick:** ✅ available")
+        elif daily_data["count"] >= 1:
+            ready = daily_data["first_use"] + PICKS_DAILY_COOLDOWN
+            lines.append(f"• **Daily pick:** ⏳ ready {discord.utils.format_dt(ready, 'R')}")
+        else:
+            lines.append("• **Daily pick:** ✅ available")
+
+        # Weekly pick: mirrored timestamp of the 7-day decorator.
+        last_weekly_pick = weekly_pick_last_used.get(uid)
+        if not last_weekly_pick or now - last_weekly_pick >= PICKS_WEEKLY_COOLDOWN:
+            lines.append("• **Weekly pick:** ✅ available")
+        else:
+            ready = last_weekly_pick + PICKS_WEEKLY_COOLDOWN
+            lines.append(f"• **Weekly pick:** ⏳ ready {discord.utils.format_dt(ready, 'R')}")
+
+        player = await Player.get_or_none(discord_id=uid)
+
+        # Daily packs: DAILY_MAX_USES uses per DAILY_COOLDOWN window on the Player row.
+        if player and player.daily_window_start:
+            window_end = player.daily_window_start + PACKS_DAILY_COOLDOWN
+            if now - player.daily_window_start >= PACKS_DAILY_COOLDOWN:
+                lines.append("• **Daily packs:** ✅ available")
+            elif player.daily_claims_used >= PACKS_DAILY_MAX_USES:
+                lines.append(
+                    f"• **Daily packs:** ⏳ {PACKS_DAILY_MAX_USES - player.daily_claims_used} "
+                    f"uses left — resets {discord.utils.format_dt(window_end, 'R')}"
+                )
+            else:
+                left = PACKS_DAILY_MAX_USES - player.daily_claims_used
+                lines.append(
+                    f"• **Daily packs:** ✅ {left}/{PACKS_DAILY_MAX_USES} uses left "
+                    f"(window resets {discord.utils.format_dt(window_end, 'R')})"
+                )
+        else:
+            lines.append(f"• **Daily packs:** ✅ {PACKS_DAILY_MAX_USES}/{PACKS_DAILY_MAX_USES} uses left")
+
+        # Weekly packs: one claim per WEEKLY_COOLDOWN.
+        if player and player.last_weekly_claim:
+            ready = player.last_weekly_claim + PACKS_WEEKLY_COOLDOWN
+            if now - player.last_weekly_claim >= PACKS_WEEKLY_COOLDOWN:
+                lines.append("• **Weekly packs:** ✅ available")
+            else:
+                lines.append(f"• **Weekly packs:** ⏳ ready {discord.utils.format_dt(ready, 'R')}")
+        else:
+            lines.append("• **Weekly packs:** ✅ available")
+
+        # /players drop cooldown lives on the Balls cog.
+        balls_cog = self.bot.get_cog("Balls")
+        drop_ready = getattr(balls_cog, "drop_cooldowns", {}).get(uid) if balls_cog else None
+        if drop_ready and drop_ready > now:
+            mins = max(1, int((drop_ready - now).total_seconds() // 60))
+            lines.append(f"• **Drop a footballer:** ⏳ ready in ~{mins} minute(s)")
+        else:
+            lines.append("• **Drop a footballer:** ✅ available")
+
+        embed = discord.Embed(
+            title="⏱️ Your cooldowns",
+            description="\n".join(lines),
+            color=discord.Colour.blurple(),
+        )
+        embed.set_footer(text="Cooldowns reset on their own — no need to do anything.")
+        await interaction.response.send_message(embed=embed, ephemeral=True)

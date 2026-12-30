@@ -22,6 +22,7 @@ from ballsdex.core.utils.transformers import (
     TradeCommandType,
     RegimeTransform,
 )
+from ballsdex.packages.boxes.cog import MAX_CURRENCY_AMOUNT
 from ballsdex.packages.trade.display import TradeViewFormat
 from ballsdex.packages.trade.menu import BulkAddView, TradeMenu, TradeViewMenu
 from ballsdex.packages.trade.trade_user import TradingUser
@@ -168,27 +169,75 @@ class Trade(commands.GroupCog):
     async def add(
         self,
         interaction: discord.Interaction["BallsDexBot"],
-        countryball: BallInstanceTransform,
+        countryball: BallInstanceTransform | None = None,
+        coins: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT] | None = None,
         special: SpecialEnabledTransform | None = None,
     ):
         """
-        Add a countryball to the ongoing trade.
+        Add a countryball or coins to the ongoing trade.
 
         Parameters
         ----------
         countryball: BallInstance
             The countryball you want to add to your proposal
+        coins: int
+            Amount of coins to include in the trade (adds to any coins already included)
         special: Special
             Filter the results of autocompletion to a special event. Ignored afterwards.
         """
-        if not countryball:
-            return
-        if not countryball.is_tradeable:
+        if not countryball and coins is None:
             await interaction.response.send_message(
-                f"You cannot trade this {settings.collectible_name}.", ephemeral=True
+                f"Please specify a {settings.collectible_name} or coins to add.",
+                ephemeral=True,
             )
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        trade, trader = self.get_trade(interaction)
+        if not trade or not trader:
+            await interaction.response.send_message(
+                "You do not have an ongoing trade.", ephemeral=True
+            )
+            return
+        if trader.locked:
+            await interaction.response.send_message(
+                "You have locked your proposal, it cannot be edited! "
+                "You can click the cancel button to stop the trade instead.",
+                ephemeral=True,
+            )
+            return
+
+        # Add coins first so an insufficient balance fails before the favourite
+        # confirmation for a countryball even appears. The balance is re-checked under a
+        # lock when the trade concludes.
+        if coins is not None:
+            await trader.player.refresh_from_db(fields=["pack_balance"])
+            if trader.player.pack_balance < trader.coins + coins:
+                await interaction.response.send_message(
+                    f"❌ You can't offer {trader.coins + coins:,} coins, your balance is "
+                    f"{trader.player.pack_balance:,}.",
+                    ephemeral=True,
+                )
+                return
+            trader.coins += coins
+            await interaction.response.send_message(
+                f"🪙 You added **{coins:,}** coins to your trade "
+                f"(total: **{trader.coins:,}**).",
+                ephemeral=True,
+            )
+            if not countryball:
+                return
+
+        assert countryball is not None
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
+        if not countryball.is_tradeable:
+            await send(f"You cannot trade this {settings.collectible_name}.", ephemeral=True)
+            return
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
         if countryball.favorite:
             view = ConfirmChoiceView(
                 interaction,
@@ -205,17 +254,6 @@ class Trade(commands.GroupCog):
             if not view.value:
                 return
 
-        trade, trader = self.get_trade(interaction)
-        if not trade or not trader:
-            await interaction.followup.send("You do not have an ongoing trade.", ephemeral=True)
-            return
-        if trader.locked:
-            await interaction.followup.send(
-                "You have locked your proposal, it cannot be edited! "
-                "You can click the cancel button to stop the trade instead.",
-                ephemeral=True,
-            )
-            return
         if countryball in trader.proposal:
             await interaction.followup.send(
                 f"You already have this {settings.collectible_name} in your proposal.",
@@ -334,20 +372,27 @@ class Trade(commands.GroupCog):
     async def remove(
         self,
         interaction: discord.Interaction["BallsDexBot"],
-        countryball: BallInstanceTransform,
+        countryball: BallInstanceTransform | None = None,
+        coins: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT] | None = None,
         special: SpecialEnabledTransform | None = None,
     ):
         """
-        Remove a countryball from what you proposed in the ongoing trade.
+        Remove a countryball or coins from what you proposed in the ongoing trade.
 
         Parameters
         ----------
         countryball: BallInstance
             The countryball you want to remove from your proposal
+        coins: int
+            Amount of coins to remove from your offer
         special: Special
             Filter the results of autocompletion to a special event. Ignored afterwards.
         """
-        if not countryball:
+        if not countryball and coins is None:
+            await interaction.response.send_message(
+                f"Please specify a {settings.collectible_name} or coins to remove.",
+                ephemeral=True,
+            )
             return
 
         trade, trader = self.get_trade(interaction)
@@ -363,15 +408,31 @@ class Trade(commands.GroupCog):
                 ephemeral=True,
             )
             return
-        if countryball not in trader.proposal:
+
+        if coins is not None:
+            removed = min(coins, trader.coins)
+            trader.coins -= removed
             await interaction.response.send_message(
+                f"🪙 You removed **{removed:,}** coins from your trade "
+                f"(total: **{trader.coins:,}**).",
+                ephemeral=True,
+            )
+            if not countryball:
+                return
+
+        assert countryball is not None
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
+        if countryball not in trader.proposal:
+            await send(
                 f"That {settings.collectible_name} is not in your proposal.", ephemeral=True
             )
             return
         trader.proposal.remove(countryball)
-        await interaction.response.send_message(
-            f"{countryball.countryball.country} removed.", ephemeral=True
-        )
+        await send(f"{countryball.countryball.country} removed.", ephemeral=True)
         await countryball.unlock()
 
     @app_commands.command()

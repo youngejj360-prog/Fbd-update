@@ -624,6 +624,35 @@ class PackType(models.Model):
             "ball in its pool). Higher relative to rarity_weight_min = rarer balls pulled less."
         ),
     )
+    regime = models.ForeignKey(
+        "Regime",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+        help_text="If set, this pack only draws footballers from this regime",
+    )
+    purchase_limit_enabled = models.BooleanField(
+        default=False,
+        help_text="When checked, purchase_limit caps total packs bought across all users",
+    )
+    purchase_limit = models.IntegerField(
+        default=0,
+        help_text="Max packs of this type that can ever be bought across all users "
+        "(only enforced when 'Limit total purchases' is checked)",
+    )
+    total_purchased = models.IntegerField(
+        default=0, help_text="Total packs of this type purchased so far"
+    )
+    per_user_limit_enabled = models.BooleanField(
+        default=False,
+        help_text="When checked, per_user_limit caps how many packs each user can ever buy",
+    )
+    per_user_limit = models.IntegerField(
+        default=0,
+        help_text="Max packs of this type a single user can ever buy "
+        "(only enforced when 'Limit per user' is checked)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -638,6 +667,11 @@ class UserPack(models.Model):
     player = models.ForeignKey(Player, on_delete=models.CASCADE, related_name="user_packs")
     pack_type = models.ForeignKey(PackType, on_delete=models.CASCADE, related_name="user_inventories")
     quantity = models.IntegerField(default=0)
+    lifetime_purchased = models.IntegerField(
+        default=0,
+        help_text="Total packs of this type this player has ever bought "
+        "(used for per-user permanent purchase limits)",
+    )
 
     class Meta:
         managed = True

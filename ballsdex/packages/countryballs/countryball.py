@@ -213,6 +213,10 @@ class BallSpawnView(View):
         # prevent countryball from being traded while spawned
         await ball_instance.lock_for_trade()
 
+        # `ball` isn't prefetched on transformer-provided instances; fetch it so the spawn
+        # card, name checks and catch flow can read its fields.
+        await ball_instance.fetch_related("ball")
+
         view = cls(bot, ball_instance.ball)
         view.ballinstance = ball_instance
         view.og_id = ball_instance.player.discord_id
@@ -310,6 +314,11 @@ class BallSpawnView(View):
             log.error(f"Missing permission to spawn ball in channel {channel}.")
         except discord.HTTPException:
             log.error("Failed to spawn ball", exc_info=True)
+        except OSError:
+            log.error(
+                f"Spawn card file '{file_location}' is missing or unreadable "
+                f"(wild_card of {self.model.country})."
+            )
         return False
 
     def is_name_valid(self, text: str) -> bool:

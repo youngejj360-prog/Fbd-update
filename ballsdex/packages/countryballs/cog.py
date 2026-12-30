@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("ballsdex.packages.countryballs")
 
+# Guilds below this size never get natural spawns, no matter how they were configured.
+MIN_GUILD_MEMBERS_FOR_SPAWN = 50
+
 
 class CountryBallsSpawner(commands.Cog):
     spawn_manager: BaseSpawnManager
@@ -52,6 +55,9 @@ class CountryBallsSpawner(commands.Cog):
         if guild.id not in self.cache:
             return
         if guild.id in self.bot.blacklist_guild:
+            return
+        if guild.member_count is not None and guild.member_count < MIN_GUILD_MEMBERS_FOR_SPAWN:
+            # server is too small: natural spawns are disabled
             return
 
         result = await self.spawn_manager.handle_message(message)

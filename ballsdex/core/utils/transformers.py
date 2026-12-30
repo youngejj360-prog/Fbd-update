@@ -161,13 +161,21 @@ class BallInstanceTransformer(ModelTransformer[BallInstance]):
         # checking if the ball does belong to user, and a custom ID wasn't forced
         if item.player.discord_id != interaction.user.id:
             raise ValidationError(f"That {settings.collectible_name} doesn't belong to you.")
-        if not item.is_tradeable:
+        # Only trade commands (extras["trade"]) reject untradable cards - view-only
+        # commands like /players info must still be able to inspect them.
+        trade_type = interaction.command.extras.get("trade") if interaction.command else None
+        if trade_type is not None and not item.is_tradeable:
             raise ValidationError(f"That {settings.collectible_name} is untradable or currently listed on the transfer market.")
 
     async def get_options(
         self, interaction: Interaction["BallsDexBot"], value: str
     ) -> list[app_commands.Choice[int]]:
-        balls_queryset = BallInstance.filter(player__discord_id=interaction.user.id, tradeable=True)
+        balls_queryset = BallInstance.filter(player__discord_id=interaction.user.id)
+
+        # Trade commands only offer tradable cards; other commands (info, favorite,
+        # lineup, ...) can select any owned card including untradable ones.
+        if interaction.command and interaction.command.extras.get("trade"):
+            balls_queryset = balls_queryset.filter(tradeable=True)
 
 
         if (special := getattr(interaction.namespace, "special", None)) and special.isdigit():

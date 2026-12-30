@@ -35,6 +35,17 @@ def _build_list_of_strings(
     proposal: list[str] = [""]
     i = 0
 
+    # Coins are always the first line of the proposal
+    if bettor.coins:
+        coins_text = f"🪙 {bettor.coins:,} coins"
+        if bettor.locked:
+            text = f"- *{coins_text}*\n"
+        else:
+            text = f"- {coins_text}\n"
+        if bettor.cancelled:
+            text = f"~~{text}~~"
+        proposal[i] += text
+
     # Add balls to proposal
     for countryball in bettor.proposal:
         cb_text = countryball.description(short=short, include_emoji=True, bot=bot, is_trade=True)

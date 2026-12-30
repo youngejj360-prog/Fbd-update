@@ -22,6 +22,7 @@ from ballsdex.core.utils.transformers import (
     RegimeTransform,
 )
 from ballsdex.packages.bet.bet_user import BettingUser
+from ballsdex.packages.boxes.cog import MAX_CURRENCY_AMOUNT
 
 from ballsdex.settings import settings
 
@@ -167,15 +168,18 @@ class Bet(commands.GroupCog):
         self,
         interaction: discord.Interaction["ballsdexBot"],
         countryball: BallInstanceTransform | None = None,
+        coins: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT] | None = None,
         special: SpecialEnabledTransform | None = None,
     ):
         """
-        Add a countryball to the ongoing bet.
+        Add a countryball or coins to the ongoing bet.
 
         Parameters
         ----------
         countryball: BallInstance
             The countryball you want to add to your proposal
+        coins: int
+            Amount of coins to stake on the bet (adds to any coins already staked)
         special: Special
             Filter the results of autocompletion to a special event. Ignored afterwards.
         """
@@ -191,18 +195,45 @@ class Bet(commands.GroupCog):
             )
             return
 
+        if not countryball and coins is None:
+            await interaction.response.send_message(
+                f"Please specify a {settings.collectible_name} or coins to add.", ephemeral=True
+            )
+            return
+
+        # Stake coins first so an insufficient balance fails before the favourite
+        # confirmation for a countryball even appears. The balance is re-checked under a
+        # lock when the bet concludes.
+        if coins is not None:
+            await bettor.player.refresh_from_db(fields=["pack_balance"])
+            if bettor.player.pack_balance < bettor.coins + coins:
+                await interaction.response.send_message(
+                    f"❌ You can't stake {bettor.coins + coins:,} coins, your balance is "
+                    f"{bettor.player.pack_balance:,}.",
+                    ephemeral=True,
+                )
+                return
+            bettor.coins += coins
+            await interaction.response.send_message(
+                f"🪙 You added **{coins:,}** coins to your bet "
+                f"(total staked: **{bettor.coins:,}**).",
+                ephemeral=True,
+            )
+            if not countryball:
+                return
+
         # Handle ball addition
-        if not countryball:
-            await interaction.response.send_message(
-                f"Please specify a {settings.collectible_name} to add.", ephemeral=True
-            )
-            return
+        assert countryball is not None
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
         if not countryball.is_tradeable:
-            await interaction.response.send_message(
-                f"You cannot bet this {settings.collectible_name}.", ephemeral=True
-            )
+            await send(f"You cannot bet this {settings.collectible_name}.", ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
         if countryball.favorite:
             view = ConfirmChoiceView(
                 interaction,
@@ -330,15 +361,18 @@ class Bet(commands.GroupCog):
         self,
         interaction: discord.Interaction["ballsdexBot"],
         countryball: BallInstanceTransform | None = None,
+        coins: app_commands.Range[int, 1, MAX_CURRENCY_AMOUNT] | None = None,
         special: SpecialEnabledTransform | None = None,
     ):
         """
-        Remove a countryball from what you proposed in the ongoing bet.
+        Remove a countryball or coins from what you proposed in the ongoing bet.
 
         Parameters
         ----------
         countryball: BallInstance
             The countryball you want to remove from your proposal
+        coins: int
+            Amount of coins to remove from your stake
         special: Special
             Filter the results of autocompletion to a special event. Ignored afterwards.
         """
@@ -356,22 +390,38 @@ class Bet(commands.GroupCog):
             )
             return
 
-        # Handle ball removal
-        if not countryball:
+        if not countryball and coins is None:
             await interaction.response.send_message(
-                f"Please specify a {settings.collectible_name} to remove.", ephemeral=True
+                f"Please specify a {settings.collectible_name} or coins to remove.",
+                ephemeral=True,
             )
             return
 
-        if countryball not in bettor.proposal:
+        if coins is not None:
+            removed = min(coins, bettor.coins)
+            bettor.coins -= removed
             await interaction.response.send_message(
+                f"🪙 You removed **{removed:,}** coins from your bet "
+                f"(total staked: **{bettor.coins:,}**).",
+                ephemeral=True,
+            )
+            if not countryball:
+                return
+
+        # Handle ball removal
+        assert countryball is not None
+        send = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
+        if countryball not in bettor.proposal:
+            await send(
                 f"That {settings.collectible_name} is not in your proposal.", ephemeral=True
             )
             return
         bettor.proposal.remove(countryball)
-        await interaction.response.send_message(
-            f"{countryball.countryball.country} removed.", ephemeral=True
-        )
+        await send(f"{countryball.countryball.country} removed.", ephemeral=True)
         await countryball.unlock()
 
     @app_commands.command()

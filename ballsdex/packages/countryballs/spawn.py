@@ -19,7 +19,15 @@ log = logging.getLogger("ballsdex.packages.countryballs")
 
 SPAWN_CHANCE_RANGE = (40, 55)
 
-CachedMessage = namedtuple("CachedMessage", ["content", "author_id"])
+CachedMessage = namedtuple("CachedMessage", ["content", "author_id", "created_at"])
+
+# How fast spawns accelerate with chat activity. recent_count is the number of messages
+# seen in the last ACTIVITY_WINDOW_SECONDS; the boost grows linearly up to
+# 1 + ACTIVITY_MAX_BOOST, so a busy server spawns noticeably faster while quiet
+# servers keep the base rate.
+ACTIVITY_WINDOW_SECONDS = 60
+ACTIVITY_MSGS_FOR_MAX_BOOST = 40
+ACTIVITY_MAX_BOOST = 2.0  # up to 3x total multiplier at peak activity
 
 
 class BaseSpawnManager:
@@ -119,8 +127,9 @@ class SpawnCooldown:
         # this is a deque, not a list
         # its property is that, once the max length is reached (100 for us),
         # the oldest element is removed, thus we only have the last 100 messages in memory
+        now = message.created_at.timestamp()
         self.message_cache.append(
-            CachedMessage(content=message.content, author_id=message.author.id)
+            CachedMessage(content=message.content, author_id=message.author.id, created_at=now)
         )
 
         if self.lock.locked():
@@ -138,7 +147,17 @@ class SpawnCooldown:
                 > 0.4
             ):
                 message_multiplier /= 2
-            self.scaled_message_count += message_multiplier
+
+            # Scale with recent chat activity: the more messages in the last minute,
+            # the faster the counter climbs toward the spawn threshold.
+            recent = sum(
+                1 for x in self.message_cache if now - x.created_at < ACTIVITY_WINDOW_SECONDS
+            )
+            activity_boost = 1 + min(
+                ACTIVITY_MAX_BOOST,
+                ACTIVITY_MAX_BOOST * recent / ACTIVITY_MSGS_FOR_MAX_BOOST,
+            )
+            self.scaled_message_count += message_multiplier * activity_boost
             await asyncio.sleep(10)
         return True
 

@@ -51,6 +51,10 @@ pick_wallet = defaultdict(int)
 # Custom daily usage tracking - stores {user_id: {'count': int, 'first_use': datetime}}
 daily_usage_tracking = {}
 
+# Last weekly pick timestamp per user - {user_id: datetime}. Display-only mirror of the
+# @checks.cooldown(1, 604800) decorator so /cooldown can report the remaining time.
+weekly_pick_last_used = {}
+
 # Command execution cooldown tracking - stores {user_id: datetime}
 command_cooldowns = {}
 
@@ -460,10 +464,10 @@ class Picks(commands.GroupCog, name="picks"):
             return
 
         # Check daily usage limits
-        can_use, remaining_uses = self.check_daily_usage(user_id)
+        can_use, remaining_uses = self.check_daily_usage(user_id_str)
 
         if not can_use:
-            cooldown_remaining = self.get_daily_cooldown_remaining(user_id)
+            cooldown_remaining = self.get_daily_cooldown_remaining(user_id_str)
             if cooldown_remaining:
                 hours = int(cooldown_remaining.total_seconds() // 3600)
                 minutes = int((cooldown_remaining.total_seconds() % 3600) // 60)
@@ -505,26 +509,27 @@ class Picks(commands.GroupCog, name="picks"):
 
         msg = await interaction.followup.send(embed=pick_embed, view=view)
 
-        # Wait for user selection
+        # Wait for user selection - on timeout auto-pick the rarest option
+        # (lowest rarity value) so the daily isn't wasted.
         await view.wait()
 
-        if view.selected_ball is None:
-            timeout_embed = Embed(title="⏰ Pick timed out!", color=Color.red())
-            timeout_embed.description = "You didn't make a selection in time."
-            await msg.edit(embed=timeout_embed, view=None)
-            return
-
-        
-
-        ball = view.selected_ball
+        auto_picked = view.selected_ball is None
+        ball = view.selected_ball if not auto_picked else min(
+            view.balls_list, key=lambda b: b.rarity
+        )
 
         # Walkout animation starts here
         walkout_embed = Embed(title="🎉 Daily Pick Opening...", color=Color.dark_gray())
         walkout_embed.set_footer(text="Come back tomorrow for your next daily pick!")
+        if auto_picked:
+            walkout_embed.description = "⏰ *No selection made — auto-picked the rarest option.*"
         await msg.edit(embed=walkout_embed, view=None)
 
         await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
+        walkout_embed.description = (
+            ("⏰ *No selection made — auto-picked the rarest option.*\n" if auto_picked else "")
+            + f"✨ **Rarity:** `{ball.rarity}`"
+        )
         await msg.edit(embed=walkout_embed)
 
         await asyncio.sleep(1.5)
@@ -583,6 +588,9 @@ class Picks(commands.GroupCog, name="picks"):
     @app_commands.checks.cooldown(1, 604800, key=lambda i: i.user.id)
     async def weekly(self, interaction: discord.Interaction[BallsDexBot]):
         user_id = interaction.user.id
+        # The discord.py cooldown decorator has already passed by this point; mirror its
+        # timestamp so /cooldown can show the remaining weekly wait.
+        weekly_pick_last_used[user_id] = datetime.now(timezone.utc)
 
         # Check if user has an ongoing weekly pick session
         if has_ongoing_session(user_id, "weekly"):
@@ -645,24 +653,27 @@ class Picks(commands.GroupCog, name="picks"):
 
         msg = await interaction.followup.send(embed=pick_embed, view=view)
 
-        # Wait for user selection
+        # Wait for user selection - on timeout auto-pick the rarest option
+        # (lowest rarity value) so the weekly isn't wasted.
         await view.wait()
 
-        if view.selected_ball is None:
-            timeout_embed = Embed(title="⏰ Pick timed out!", color=Color.red())
-            timeout_embed.description = "You didn't make a selection in time."
-            await msg.edit(embed=timeout_embed, view=None)
-            return
-
-        ball = view.selected_ball
+        auto_picked = view.selected_ball is None
+        ball = view.selected_ball if not auto_picked else min(
+            view.balls_list, key=lambda b: b.rarity
+        )
 
         # Walkout animation starts here
         walkout_embed = Embed(title="🎉 Weekly Pick Opening...", color=Color.dark_gray())
         walkout_embed.set_footer(text="Come back in 7 days for your next weekly pick!")
+        if auto_picked:
+            walkout_embed.description = "⏰ *No selection made — auto-picked the rarest option.*"
         await msg.edit(embed=walkout_embed, view=None)
 
         await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
+        walkout_embed.description = (
+            ("⏰ *No selection made — auto-picked the rarest option.*\n" if auto_picked else "")
+            + f"✨ **Rarity:** `{ball.rarity}`"
+        )
         await msg.edit(embed=walkout_embed)
 
         await asyncio.sleep(1.5)
@@ -848,26 +859,27 @@ class Picks(commands.GroupCog, name="picks"):
 
         msg = await interaction.followup.send(embed=pick_embed, view=view)
 
-        # Wait for user selection
+        # Wait for user selection - on timeout auto-pick the rarest option
+        # (lowest rarity value) so the wallet pick isn't wasted.
         await view.wait()
 
-        if view.selected_ball is None:
-            timeout_embed = Embed(title="⏰ Pick timed out!", color=Color.red())
-            timeout_embed.description = "You didn't make a selection in time."
-            await msg.edit(embed=timeout_embed, view=None)
-            return
-
-        
-
-        ball = view.selected_ball
+        auto_picked = view.selected_ball is None
+        ball = view.selected_ball if not auto_picked else min(
+            view.balls_list, key=lambda b: b.rarity
+        )
 
         # Walkout animation starts here
         walkout_embed = Embed(title="🎁 Opening Pick...", color=Color.dark_gray())
         walkout_embed.set_footer(text="FootballDex Picks")
+        if auto_picked:
+            walkout_embed.description = "⏰ *No selection made — auto-picked the rarest option.*"
         await msg.edit(embed=walkout_embed, view=None)
 
         await asyncio.sleep(1.5)
-        walkout_embed.description = f"✨ **Rarity:** `{ball.rarity}`"
+        walkout_embed.description = (
+            ("⏰ *No selection made — auto-picked the rarest option.*\n" if auto_picked else "")
+            + f"✨ **Rarity:** `{ball.rarity}`"
+        )
         await msg.edit(embed=walkout_embed)
 
         await asyncio.sleep(1.5)

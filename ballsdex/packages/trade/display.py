@@ -73,6 +73,17 @@ def _build_list_of_strings(
     proposal: list[str] = [""]
     i = 0
 
+    # Coins are always the first line of the proposal
+    if trader.coins:
+        coins_text = f"🪙 {trader.coins:,} coins"
+        if trader.locked:
+            text = f"- *{coins_text}*\n"
+        else:
+            text = f"- {coins_text}\n"
+        if trader.cancelled:
+            text = f"~~{text}~~"
+        proposal[i] += text
+
     for countryball in trader.proposal:
         cb_text = countryball.description(short=short, include_emoji=True, bot=bot, is_trade=True)
         if trader.locked:
